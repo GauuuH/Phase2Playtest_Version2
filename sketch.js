@@ -200,7 +200,7 @@ const CHAR_BODY = [255, 0, 255];        // 预处理时填入的“身体标记�
 const CHAR_SIZE = CELL * 0.92;          // 贴图边长（等比缩放，整图放进一格内）
 const CHAR_FEET_OFFSET = -CELL * 0.13;  // 脚部对齐影子位置的垂直偏移
 const CHAR_POSE_EPS = 0.25;             // 横向位移阈值（px/帧），低于视为静止 → idle
-let charImgIdle = null;                 // 三张贴图（preload 加载，失败不致命）
+let charImgIdle = null;                 // 三张贴图（setup 内异步加载，失败不致命）
 let charImgLeft = null;
 let charImgRight = null;
 const charTintCache = new Map();        // 'pose:colorIdx' -> 染好玩家色的 p5.Image
@@ -2074,15 +2074,17 @@ function colorOf(i) {
 
 /* ============================================================
  * 角色贴图渲染 —— 三张像素小人共用，身体染成各自的玩家色
- *   · preload() 加载三张底图（assets/characters/*.png，失败退回圆形兜底）；
+ *   · loadCharacterImages()（setup 内异步加载，成功/失败回调，
+ *     绝不阻塞启动；失败退回彩色圆形兜底）；
  *   · charImageFor() 按 (pose, 颜色) 缓存染好的副本：只替换身体标记色
- *     CHAR_BODY，黑描边 / 白脸 / 透明背景原样保留；
+ *     CHAR_BODY，黑描边 / 白脸 / 透明背景原样保留；染色失败返回 null
+ *     （画布被污染等），同样退回圆形兜底；
  *   · 朝向（纯视觉，不动任何同步数据）：按视觉坐标横向位移判断——
  *     左移 walk_left、右移 walk_right、上下/静止 idle；
  *   · noSmooth()（setup 内）→ 最近邻采样，保持像素风锐利。
  * ============================================================ */
 
-/* 指定朝向 + 玩家颜色下标的角色贴图（缓存；底图缺失/未加载完 → null） */
+/* 指定朝向 + 玩家颜色下标的角色贴图（缓存；底图缺失/未加载完/染色失败 → null） */
 function charImageFor(pose, colorIdx) {
   const base = pose === 'left' ? charImgLeft : (pose === 'right' ? charImgRight : charImgIdle);
   if (!base || !base.width) return null;
@@ -2090,17 +2092,23 @@ function charImageFor(pose, colorIdx) {
   const key = pose + ':' + idx;
   let img = charTintCache.get(key);
   if (img) return img;
-  img = base.get();          // 复制副本染色，不改动加载的底图
-  img.loadPixels();
-  const p = img.pixels;
-  const col = PALETTE[idx];
-  for (let i = 0; i < p.length; i += 4) {
-    if (p[i + 3] < 128) continue;   // 透明背景保持透明
-    if (p[i] === CHAR_BODY[0] && p[i + 1] === CHAR_BODY[1] && p[i + 2] === CHAR_BODY[2]) {
-      p[i] = col[0]; p[i + 1] = col[1]; p[i + 2] = col[2];   // 身体 → 玩家色
+  try {
+    img = base.get();          // 复制副本染色，不改动加载的底图
+    img.loadPixels();
+    const p = img.pixels;
+    const col = PALETTE[idx];
+    for (let i = 0; i < p.length; i += 4) {
+      if (p[i + 3] < 128) continue;   // 透明背景保持透明
+      if (p[i] === CHAR_BODY[0] && p[i + 1] === CHAR_BODY[1] && p[i + 2] === CHAR_BODY[2]) {
+        p[i] = col[0]; p[i + 1] = col[1]; p[i + 2] = col[2];   // 身体 → 玩家色
+      }
     }
+    img.updatePixels();
+  } catch (e) {
+    // 像素读取失败（如画布被污染）：返回 null → 退回圆形兜底，绝不让 draw() 崩溃
+    if (typeof console !== 'undefined') console.warn('[characters] tint failed · circle fallback', e);
+    return null;
   }
-  img.updatePixels();
   charTintCache.set(key, img);
   return img;
 }
@@ -2743,11 +2751,37 @@ function initLocalState() {
   };
 }
 
-/* p5 预加载：三张角色贴图（加载失败不致命，drawOnePlayer 自动退回彩色圆形） */
-function preload() {
-  try { charImgIdle = loadImage('assets/characters/idle.png?v=1'); } catch (e) { charImgIdle = null; }
-  try { charImgLeft = loadImage('assets/characters/walk_left.png?v=1'); } catch (e) { charImgLeft = null; }
-  try { charImgRight = loadImage('assets/characters/walk_right.png?v=1'); } catch (e) { charImgRight = null; }
+/* ============================================================
+ * 角色贴图加载 —— 故意不用 preload()（本次白屏事故的修复）：
+ *   p5 1.9.4 的 loadImage() 用 fetch 加载图片；在 preload() 里若加载
+ *   失败且未提供 failureCallback，p5 的预加载计数不会递减 → setup()/
+ *   draw() 永远不执行 → 整个游戏白屏（fetch 在 file:// 下必然失败、
+ *   或服务器上路径大小写不匹配 404 时都会触发）。
+ *   因此改为在 setup() 里异步加载，并显式提供成功/失败回调：
+ *   · 成功回调：贴图就绪，下一帧起自动切换为像素小人；
+ *   · 失败回调：仅 console 告警，保持彩色圆形兜底，游戏照常运行；
+ *   · 无论成败都不会阻塞 setup()/draw()。
+ * ============================================================ */
+function loadCharacterImages() {
+  const warn = (name, err) => {
+    if (typeof console !== 'undefined') {
+      console.warn('[characters] failed to load ' + name + ' · using circle fallback', err || '');
+    }
+  };
+  try {
+    loadImage('assets/characters/idle.png?v=1',
+      (img) => { charImgIdle = img; },
+      (err) => warn('idle.png', err));
+    loadImage('assets/characters/walk_left.png?v=1',
+      (img) => { charImgLeft = img; },
+      (err) => warn('walk_left.png', err));
+    loadImage('assets/characters/walk_right.png?v=1',
+      (img) => { charImgRight = img; },
+      (err) => warn('walk_right.png', err));
+  } catch (err) {
+    // loadImage 的同步异常（非法路径等）同样不影响游戏启动
+    warn('all images', err);
+  }
 }
 
 function setup() {
@@ -2836,7 +2870,14 @@ function setup() {
     reportInitError('camera', err);
   }
 
-  // ── 5) 初始化完成：显示明确的成功信息（瞬时提示后回到常规状态文本） ──
+  // ── 5) 角色贴图：setup 内异步加载（绝不阻塞启动；失败保持圆形兜底） ──
+  try {
+    loadCharacterImages();
+  } catch (err) {
+    reportInitError('characters', err);
+  }
+
+  // ── 6) 初始化完成：显示明确的成功信息（瞬时提示后回到常规状态文本） ──
   if (debugState.mode) {
     debugState.message = 'Init complete · offline';
   } else {
