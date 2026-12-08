@@ -1,8 +1,10 @@
 /* ============================================================
  * 格子漫游 · Grid Walker —— sketch.js
  *
- * 24×24 格子地图 + Camera Follow（只跟随自己的角色）
+ * 动态地图 + Camera Follow（只跟随自己的角色）
  * 手机竖屏游戏，电脑仅用于开发调试
+ * 地图尺寸 26×26 ~ 52×52 按本局锁定参与者人数查表（见 gridSizeFor /
+ * shared.game.gridSize），单格像素大小与玩法不变。
  *
  * ── 多人架构（SharedRoom / MQTT，复用 DECIDER Phase2 旧项目方案） ──
  * 没有“电脑 Host 大屏”：每部手机运行同一个页面，直接加入同一个共享
@@ -136,12 +138,14 @@
  *     进入的新格子，ts 相对本局开始），本地保存于 traceAll[round][id]；
  *   · 联机：每个客户端记录并广播自己的移动事件（t:'trace'，含局号、
  *     玩家 ID、递增序号、坐标、时间戳；约 80 字节/条、qos 0），接收端
- *     按 (round,id,seq) 去重、乱序容忍、局号过滤；room-state 快照携带
+ *     按 (round,id,seq) 去重、乱序容忍、局号过滤；坐标合法性检查按本局
+ *     gridSize 动态判定（不再是固定的 23 上限）；room-state 快照携带
  *     本局轨迹供重连设备补全 —— 不依赖低频位置快照推断路径；
- *   · ended → 隐藏全部游戏 UI，纯色深色背景（#171B22）上把 24×24 地图
- *     等比例完整映射到屏幕，按统一时间轴把整局约 120 秒移动历史压缩成
- *     ~8 秒轨迹重绘动画（仅水平/垂直线段、玩家本色、轻微透明叠加），
- *     动画结束保留静态艺术画面；RESULTS 按钮查看原排行榜，PLAY AGAIN 不变；
+ *   · ended → 隐藏全部游戏 UI，纯色深色背景（#171B22）上把当前地图
+ *     （GRID×GRID，26×26 ~ 52×52）等比例完整映射到屏幕，按统一时间轴
+ *     把整局约 120 秒移动历史压缩成 ~8 秒轨迹重绘动画（仅水平/垂直线段、
+ *     玩家本色、轻微透明叠加），动画结束保留静态艺术画面；RESULTS 按钮
+ *     查看原排行榜，PLAY AGAIN 不变；
  *   · 新一局自动清空轨迹数据，杜绝不同 Round 轨迹混合。
  *
  * ── 操作方式（手机） ──
@@ -188,11 +192,70 @@ function isDebugLocal() {
 }
 debugState.mode = isDebugLocal();
 
-/* ---------------- 世界配置 ---------------- */
-const GRID   = 24;            // 24 × 24 格子地图
-const CELL   = 40;            // 每格像素
-const WORLD_W = GRID * CELL;  // 地图总宽 960px
-const WORLD_H = GRID * CELL;  // 地图总高 960px（大于手机屏幕）
+/* ---------------- 世界配置（地图尺寸按本局参与者人数动态化） ----------------
+ * · 单格像素 CELL 固定不变：地图扩大后正常游戏中的格子视觉大小不变，
+ *   Camera Follow 仍只显示角色附近区域（不把整图缩进手机屏幕）；
+ * · 地图边长 GRID 为模块级变量：每局开始（countdown 锁定参与者名单）时
+ *   写入 shared.game.gridSize 并同步到本机，整个 Round 保持不变；
+ * · 所有用到 GRID / WORLD_W / WORLD_H 的功能（移动边界、摄像机、地砖、
+ *   占地计分、Object 布局、基地分配、结算地图、Movement Traces）都
+ *   读取当前值，自动适配 26×26 ~ 52×52 的全部尺寸。 */
+const CELL   = 40;            // 每格像素（视觉大小恒定）
+const MIN_GRID = 26;          // 最小地图（2~3 人）：26 × 26
+const MAX_GRID = 52;          // 最大地图（26~30 人）：52 × 52
+let GRID   = MIN_GRID;        // 当前地图边长（每局锁定，整局不变）
+let WORLD_W = GRID * CELL;    // 地图总宽（像素）
+let WORLD_H = GRID * CELL;    // 地图总高（像素）
+
+/* 地图边长按本局锁定的参与者人数查表（与 Object 数量表同源） */
+function gridSizeFor(playerCount) {
+  if (playerCount <= 3) return 26;
+  if (playerCount <= 6) return 28;
+  if (playerCount <= 9) return 32;
+  if (playerCount <= 12) return 36;
+  if (playerCount <= 15) return 40;
+  if (playerCount <= 20) return 44;
+  if (playerCount <= 25) return 48;
+  return 52;
+}
+
+/* 切换本机地图尺寸（WORLD_W / WORLD_H 同步更新）。
+ * 只在同步本局共享状态时调用，见 syncGridFromShared()。 */
+function setGridSize(n) {
+  if (typeof n !== 'number' || !isFinite(n)) n = MIN_GRID;
+  n = Math.max(MIN_GRID, Math.min(MAX_GRID, Math.round(n)));
+  if (n === GRID) return;
+  GRID = n;
+  WORLD_W = GRID * CELL;
+  WORLD_H = GRID * CELL;
+}
+
+/* 本局地图尺寸的权威来源 = shared.game.gridSize（随参与者名单在 countdown
+ * 一起锁定并写入 running）。缺失时退回「本局锁定参与者人数查表」，
+ * 参与者名单也缺失（lobby / PLAY AGAIN 后）→ 最小地图。绝不使用实时
+ * 在线人数，保证断线/重连/中途加入都不会改变进行中的地图，且所有
+ * 设备最终使用完全相同的尺寸；收到旧局数据会被 (ts,id) 裁决丢弃，
+ * 不会反向修改当前地图。 */
+function targetGridSize() {
+  const g = window.shared.game;
+  if (g && typeof g.gridSize === 'number') return g.gridSize;
+  const ids = gameParticipants();
+  if (ids.length > 0) return gridSizeFor(ids.length);
+  return MIN_GRID;
+}
+
+function syncGridFromShared() {
+  setGridSize(targetGridSize());
+}
+
+/* 默认出生点 = 地图中心格（首次进入 / PLAY AGAIN 后等待时的站立位置） */
+function gridCenter() {
+  return Math.floor(GRID / 2);
+}
+/* 开赛前默认出生格（模块加载时按最小地图锁定，与 netInit/initLocalState
+ * 的初始坐标一致；applyMyBase 用它判断「仍站在默认出生点」的观战/重载者） */
+const SPAWN_DEFAULT_X = gridCenter();
+const SPAWN_DEFAULT_Y = gridCenter();
 
 /* ---------------- 操作配置 ---------------- */
 const SWIPE_DIST   = 30;    // 滑动判定距离（px）
@@ -285,23 +348,24 @@ function tileColorOfIdx(colorIdx) {
   ];
 }
 
-/* Object 视觉：唯一 ID（o1..o13）→ Emoji 下标固定映射，所有设备一致。
+/* Object 视觉：唯一 ID（o1..o16）→ Emoji 下标固定映射，所有设备一致。
  * Emoji 仅作为视觉资源，不进入同步逻辑。 */
 const OBJECT_EMOJIS = [
   '📺', '📻', '📷', '🎮', '💻', '📱', '🎸',
-  '🧸', '📼', '💿', '📚', '🕹️', '🎧'
+  '🧸', '📼', '💿', '📚', '🕹️', '🎧',
+  '🎥', '💾', '📟'
 ];
 
-/* 动态 Object 数量：按本局参与玩家人数查表 */
+/* 动态 Object 数量：按本局参与玩家人数查表（与地图尺寸表配套） */
 function objectCountFor(playerCount) {
-  if (playerCount <= 3) return 2;
-  if (playerCount <= 6) return 3;
-  if (playerCount <= 9) return 4;
-  if (playerCount <= 12) return 5;
-  if (playerCount <= 15) return 7;
-  if (playerCount <= 20) return 9;
-  if (playerCount <= 25) return 11;
-  return 13;
+  if (playerCount <= 3) return 3;
+  if (playerCount <= 6) return 5;
+  if (playerCount <= 9) return 6;
+  if (playerCount <= 12) return 8;
+  if (playerCount <= 15) return 10;
+  if (playerCount <= 20) return 12;
+  if (playerCount <= 25) return 14;
+  return 16;
 }
 
 /* 带种子 PRNG（mulberry32）：布局生成可复现，但实际以共享状态为准 */
@@ -317,7 +381,7 @@ function mulberry32(seed) {
 
 /* ============================================================
  * Object 布局生成 —— 公平性约束的随机布局
- * · 数量仍按本局参与人数查表（objectCountFor，2~13 个）；
+ * · 数量按本局参与人数查表（objectCountFor，3~16 个）；
  * · 位置依据本局真实基地分配（bases）生成：所有基地 6 格及其
  *   紧邻格（曼哈顿距离 ≤ OBJ_BASE_CLEAR）禁止生成；
  * · Object 之间保持最小曼哈顿距离（OBJ_MIN_DIST），避免扎堆；
@@ -325,9 +389,13 @@ function mulberry32(seed) {
  *   公平性排序（差距小优先 → 最远距离小优先 → Object 间距大优先），
  *   在最优差距 + 容差内的候选中随机取一份 —— 公平且保留随机性，
  *   且每局位置不同；
- * · 种子 = 局号 + 基地坐标：同一局所有设备算出完全相同的布局，
- *   并随 running 一起写入 shared.game.objects（权威状态），
+ * · 种子 = 局号 + 地图边长 + 基地坐标：同一局所有设备算出完全相同的
+ *   布局，并随 running 一起写入 shared.game.objects（权威状态），
  *   绝不由每台设备各自随机；
+ * · 地图边长 grid 由本局 gridSize 传入：候选格覆盖整张动态地图
+ *   （不再是固定 24×24 的中部范围）；Object 变多后若最小距离约束
+ *   过严导致采样困难，会逐步放宽间距（≥ 2 兜底）并最终回退为
+ *   任意不重叠格子，布局生成不会失败；
  * · Object 仍是公共资源：不按玩家固定分配，拾取/携带/抢夺/交付/计分规则不变。
  * ============================================================ */
 const OBJ_MIN_DIST   = 6;   // Object 间最小曼哈顿距离（避免多个 Object 挤在一起）
@@ -355,35 +423,40 @@ function baseAnchors(bases) {
   return anchors;
 }
 
-function generateObjectLayout(round, bases, playerCount) {
+function generateObjectLayout(round, bases, playerCount, grid) {
+  const g = (typeof grid === 'number' && isFinite(grid)) ? Math.round(grid) : GRID;
   const count = objectCountFor(playerCount);
   const anchors = baseAnchors(bases);
 
-  // 种子混合局号与基地分布：同一局一致、不同局必然不同
-  let seed = ((Math.floor(round) * 7919 + anchors.length * 131) | 0) >>> 0;
+  // 种子混合局号、地图边长与基地分布：同一局一致、不同局必然不同
+  let seed = ((Math.floor(round) * 7919 + anchors.length * 131 + g * 17) | 0) >>> 0;
   for (const a of anchors) {
-    seed = (Math.imul(seed, 33) ^ (a.x * 24 + a.y)) >>> 0;
+    seed = (Math.imul(seed, 33) ^ (a.x * g + a.y)) >>> 0;
   }
   const rng = mulberry32(seed);
 
   // 候选格子：排除所有基地 6 格及其紧邻格；无基地信息（异常兜底）时
-  // 退回旧逻辑的中部区域（x,y ∈ [3,20]，天然避开四周出生点）
+  // 退回地图中部区域（四周留出约 1/8 边距，天然避开四周出生点，
+  // 边距随地图尺寸缩放，不再固定 24×24 的 [3,20] 范围）
   const blocked = new Set();
   for (const a of anchors) {
-    for (const c of baseCellsFor(a)) {
+    for (const c of baseCellsFor(a, g)) {
       for (let dy = -OBJ_BASE_CLEAR; dy <= OBJ_BASE_CLEAR; dy++) {
         for (let dx = -OBJ_BASE_CLEAR; dx <= OBJ_BASE_CLEAR; dx++) {
           const x = c.x + dx, y = c.y + dy;
-          if (x >= 0 && x < GRID && y >= 0 && y < GRID) blocked.add(x + ',' + y);
+          if (x >= 0 && x < g && y >= 0 && y < g) blocked.add(x + ',' + y);
         }
       }
     }
   }
   const allowed = [];
-  for (let y = 0; y < GRID; y++) {
-    for (let x = 0; x < GRID; x++) {
+  for (let y = 0; y < g; y++) {
+    for (let x = 0; x < g; x++) {
       if (blocked.has(x + ',' + y)) continue;
-      if (anchors.length === 0 && (x < 3 || x > 20 || y < 3 || y > 20)) continue;
+      if (anchors.length === 0) {
+        const m = Math.max(2, Math.floor(g / 8));
+        if (x < m || x > g - 1 - m || y < m || y > g - 1 - m) continue;
+      }
       allowed.push({ x: x, y: y });
     }
   }
@@ -571,47 +644,52 @@ function generateObjectLayout(round, bases, playerCount) {
 }
 
 /* ============================================================
- * 基地分配 —— 与颜色/身份解耦，随本局人数动态计算
+ * 基地分配 —— 与颜色/身份解耦，随本局人数与地图尺寸动态计算
  * 输入：按唯一玩家 ID 字典序排序的本局参与者名单（来自共享状态，
- *       绝不依赖各设备本地 guests 数组顺序）
+ *       绝不依赖各设备本地 guests 数组顺序）+ 本局地图边长 grid
  * 输出：{ playerId: {x, y} }，所有设备用同一算法得到完全相同的结果，
  *       并随 countdown 一起写入 shared.game.bases 作为权威状态。
  * 布局：2 人左右水平对称；4 人四角；8 人四角+四边中点；
- *       其他人数沿地图外圈（88 个边缘格）均匀取点，互不重叠。
+ *       其他人数沿地图外圈（4*(grid-2) 个边缘格）均匀取点，互不重叠；
+ * 所有坐标由 grid 动态计算，任何尺寸下基地 6 格都在地图边界内。
  * ============================================================ */
-function perimeterCellList() {
+function perimeterCellList(grid) {
+  const g = (typeof grid === 'number' && isFinite(grid)) ? Math.round(grid) : GRID;
   const cells = [];
-  for (let x = 1; x <= 22; x++) cells.push({ x: x, y: 0 });
-  for (let y = 1; y <= 22; y++) cells.push({ x: 23, y: y });
-  for (let x = 22; x >= 1; x--) cells.push({ x: x, y: 23 });
-  for (let y = 22; y >= 1; y--) cells.push({ x: 0, y: y });
-  return cells;   // 88 个边缘格
+  for (let x = 1; x <= g - 2; x++) cells.push({ x: x, y: 0 });
+  for (let y = 1; y <= g - 2; y++) cells.push({ x: g - 1, y: y });
+  for (let x = g - 2; x >= 1; x--) cells.push({ x: x, y: g - 1 });
+  for (let y = g - 2; y >= 1; y--) cells.push({ x: 0, y: y });
+  return cells;   // 4*(g-2) 个边缘格（不含四角）
 }
 
-function computeBases(sortedIds) {
+function computeBases(sortedIds, grid) {
+  const g = (typeof grid === 'number' && isFinite(grid)) ? Math.round(grid) : GRID;
+  const last = g - 1;
+  const mid = Math.floor(g / 2);
   const bases = {};
   const n = (sortedIds || []).length;
   if (n <= 0) return bases;
   if (n === 2) {
     // 两名玩家：最左 / 最右，水平对称
-    bases[sortedIds[0]] = { x: 0, y: 12 };
-    bases[sortedIds[1]] = { x: 23, y: 12 };
+    bases[sortedIds[0]] = { x: 0, y: mid };
+    bases[sortedIds[1]] = { x: last, y: mid };
   } else if (n === 4) {
     // 四名玩家：四个角落
     bases[sortedIds[0]] = { x: 0, y: 0 };
-    bases[sortedIds[1]] = { x: 23, y: 0 };
-    bases[sortedIds[2]] = { x: 0, y: 23 };
-    bases[sortedIds[3]] = { x: 23, y: 23 };
+    bases[sortedIds[1]] = { x: last, y: 0 };
+    bases[sortedIds[2]] = { x: 0, y: last };
+    bases[sortedIds[3]] = { x: last, y: last };
   } else if (n === 8) {
     // 八名玩家：四角 + 四条边中点
     const pts = [
-      { x: 0, y: 0 }, { x: 23, y: 0 }, { x: 0, y: 23 }, { x: 23, y: 23 },
-      { x: 12, y: 0 }, { x: 23, y: 12 }, { x: 12, y: 23 }, { x: 0, y: 12 }
+      { x: 0, y: 0 }, { x: last, y: 0 }, { x: 0, y: last }, { x: last, y: last },
+      { x: mid, y: 0 }, { x: last, y: mid }, { x: mid, y: last }, { x: 0, y: mid }
     ];
     for (let i = 0; i < 8; i++) bases[sortedIds[i]] = pts[i];
   } else {
     // 其他人数：沿外圈均匀取点
-    const P = perimeterCellList();
+    const P = perimeterCellList(g);
     for (let i = 0; i < n; i++) {
       bases[sortedIds[i]] = P[Math.floor((i * P.length) / n)];
     }
@@ -629,37 +707,38 @@ function computeBases(sortedIds) {
  *   · 基地 6 格默认即主人色（渲染层直接覆盖）、不可被占领（captureCell
  *     跳过）、不计分（scoreOf 排除）。
  * ============================================================ */
-function baseCellsFor(b) {
+function baseCellsFor(b, grid) {
   if (!b || typeof b.x !== 'number' || typeof b.y !== 'number') return [];
+  const g = (typeof grid === 'number' && isFinite(grid)) ? Math.round(grid) : GRID;
   const ax = b.x, ay = b.y;
   const cells = [];
 
   // 角点：3×2 块，向内铺开
-  if ((ax === 0 || ax === GRID - 1) && (ay === 0 || ay === GRID - 1)) {
-    const x0 = ax === 0 ? 0 : GRID - 3;
-    const y0 = ay === 0 ? 0 : GRID - 2;
+  if ((ax === 0 || ax === g - 1) && (ay === 0 || ay === g - 1)) {
+    const x0 = ax === 0 ? 0 : g - 3;
+    const y0 = ay === 0 ? 0 : g - 2;
     for (let dx = 0; dx < 3; dx++) {
       for (let dy = 0; dy < 2; dy++) cells.push({ x: x0 + dx, y: y0 + dy });
     }
     return cells;
   }
   // 顶/底边：沿边 3 格宽 × 向内 2 格深
-  if (ay === 0 || ay === GRID - 1) {
-    const y1 = ay === 0 ? 1 : GRID - 2;
+  if (ay === 0 || ay === g - 1) {
+    const y1 = ay === 0 ? 1 : g - 2;
     for (let k = -1; k <= 1; k++) {
       const x = ax + k;
-      if (x < 0 || x >= GRID) continue;
+      if (x < 0 || x >= g) continue;
       cells.push({ x: x, y: ay });
       cells.push({ x: x, y: y1 });
     }
     return cells;
   }
   // 左/右边：沿边 3 格高 × 向内 2 格深
-  if (ax === 0 || ax === GRID - 1) {
-    const x1 = ax === 0 ? 1 : GRID - 2;
+  if (ax === 0 || ax === g - 1) {
+    const x1 = ax === 0 ? 1 : g - 2;
     for (let k = -1; k <= 1; k++) {
       const y = ay + k;
-      if (y < 0 || y >= GRID) continue;
+      if (y < 0 || y >= g) continue;
       cells.push({ x: ax, y: y });
       cells.push({ x: x1, y: y });
     }
@@ -669,8 +748,8 @@ function baseCellsFor(b) {
   for (let dx = -1; dx <= 1; dx++) {
     for (let dy = 0; dy <= 1; dy++) {
       cells.push({
-        x: Math.max(0, Math.min(GRID - 1, ax + dx)),
-        y: Math.max(0, Math.min(GRID - 1, ay + dy))
+        x: Math.max(0, Math.min(g - 1, ax + dx)),
+        y: Math.max(0, Math.min(g - 1, ay + dy))
       });
     }
   }
@@ -678,15 +757,18 @@ function baseCellsFor(b) {
 }
 
 /* 基地格占用表（"x,y" → 主人 id）：按 shared.game.bases 惰性重建；
+ * 缓存键同时包含 bases 引用与当前地图边长（换局换图时强制重建）；
  * 无共享基地（单机/诊断/旧状态）时退回 me / guests 的 baseX/baseY
  * 锚点铺开的 6 格，保证所有逻辑（占地跳过/计分排除/交付判定）一致。 */
 let baseCellsRef = null;
+let baseCellGrid = -1;
 let baseCellMap = new Map();
 function ensureBaseCellMap() {
   const g = window.shared.game;
   const bases = (g && g.bases && typeof g.bases === 'object') ? g.bases : null;
-  if (bases === baseCellsRef) return baseCellMap;
+  if (bases === baseCellsRef && GRID === baseCellGrid) return baseCellMap;
   baseCellsRef = bases;
+  baseCellGrid = GRID;
   const map = new Map();
   if (bases && Object.keys(bases).length > 0) {
     for (const id of Object.keys(bases)) {
@@ -885,7 +967,7 @@ function applyMyBase() {
   me.baseY = b.y;
 
   const p = gamePhase();
-  const freshDefault = me.x === 12 && me.y === 12;
+  const freshDefault = me.x === SPAWN_DEFAULT_X && me.y === SPAWN_DEFAULT_Y;
   if (p === 'lobby' || p === 'countdown' || (p === 'running' && freshDefault)) {
     me.x = b.x;
     me.y = b.y;
@@ -942,10 +1024,21 @@ function resetMyPlayer() {
       window.shared.objects[me.carryingObject] = { state: 'ground' };
     }
   }
-  if (me.baseX != null && me.baseY != null) {
-    me.x = me.baseX;   // 回到自己的基地
-    me.y = me.baseY;
+  // 落位：共享基地存在（countdown/running）→ 回到自己的基地；
+  // 尚无基地（PLAY AGAIN 后的 lobby / 首次进入）→ 清空旧基地锚点并站到
+  // 当前地图中心，避免上一局（更大/更小的地图）旧坐标落出地图边界。
+  const g0 = window.shared.game;
+  const bases0 = (g0 && g0.bases && typeof g0.bases === 'object' && Object.keys(g0.bases).length > 0)
+    ? g0.bases : null;
+  if (bases0 && bases0[myOwnerId()]) {
+    me.baseX = bases0[myOwnerId()].x;
+    me.baseY = bases0[myOwnerId()].y;
+  } else {
+    me.baseX = null;
+    me.baseY = null;
   }
+  me.x = constrain(me.baseX != null ? me.baseX : gridCenter(), 0, GRID - 1);
+  me.y = constrain(me.baseY != null ? me.baseY : gridCenter(), 0, GRID - 1);
   me.carryingObject = null;
   me.delivered = 0;
   me.ready = false;              // 新一局：所有人恢复 Not Ready
@@ -972,6 +1065,7 @@ function resetMyPlayer() {
 // 每帧调用：局号推进 / 倒计时锁定 / 结束 / 计分
 function updateGameFlow() {
   if (!window.shared.game) window.shared.game = { phase: 'lobby', round: 0 };
+  syncGridFromShared();   // 先同步本局地图尺寸（shared.game.gridSize 为权威值）
   const g = window.shared.game;
   const round = typeof g.round === 'number' ? g.round : 0;
   const phase = gamePhase();
@@ -1024,6 +1118,8 @@ function updateGameFlow() {
  *   countdown 归零 → 写 running（参与者名单沿用 countdown 的名单）。
  *   每一步都是阶段转换：先改本地 phase 再广播，(ts,id) LWW 收敛，
  *   不会因消息延迟重复触发（取消后必须重新出现上升沿才会再倒计时）。
+ *   地图尺寸 gridSize 在 countdown 随参与者名单一起锁定（按人数查表），
+ *   running 沿用同一值 —— 整个 Round 不变；PLAY AGAIN 后按新人数重新选择。
  * ============================================================ */
 function updateReadyFlow() {
   if (isShareConfigured() && !isConnected()) return;   // 未连接：不参与仲裁
@@ -1036,13 +1132,16 @@ function updateReadyFlow() {
     if (allReady && game.lastAllReady !== true) {
       game.lastAllReady = true;   // 上升沿：只写一次
       const ids = currentParticipantIds();
+      const gs = gridSizeFor(ids.length);   // 地图尺寸随参与者名单一起锁定
       window.shared.game = {
         phase: 'countdown',
         round: round,
         readyAt: Date.now(),
         participants: ids,
-        bases: computeBases(ids)      // 基地分配随参与者名单一起锁定
+        bases: computeBases(ids, gs),       // 基地分配按本局地图尺寸计算
+        gridSize: gs
       };
+      syncGridFromShared();       // 立即切换本机地图（基地/落位同帧使用新尺寸）
     } else if (!allReady) {
       game.lastAllReady = false;
     }
@@ -1057,26 +1156,31 @@ function updateReadyFlow() {
     if (!allPlayersReady()) {
       game.lastAllReady = false;
       window.shared.game = { phase: 'lobby', round: round, participants: [], bases: {} };
+      syncGridFromShared();       // 回到最小地图（lobby 默认尺寸）
       return;
     }
 
-    // 到点：统一开赛。多台同时写 running（同一 round、同一名单/基地），
+    // 到点：统一开赛。多台同时写 running（同一 round、同一名单/基地/地图尺寸），
     // (ts,id) LWW 收敛出唯一 startAt 与 Object 布局
     if (remain <= 0) {
       const ids = (g.participants && g.participants.length > 0)
         ? g.participants.map(String)
         : currentParticipantIds();
+      const gs = (typeof g.gridSize === 'number' && isFinite(g.gridSize))
+        ? g.gridSize : gridSizeFor(ids.length);   // 地图尺寸沿用 countdown 锁定的值
       const bases = (g.bases && typeof g.bases === 'object')
         ? g.bases
-        : computeBases(ids.slice().sort());
+        : computeBases(ids.slice().sort(), gs);
       window.shared.game = {
         phase: 'running',
         round: round,
         startAt: Date.now(),
         participants: ids,
         bases: bases,
-        objects: generateObjectLayout(round, bases, ids.length)   // 依据本局真实基地分布生成
+        gridSize: gs,
+        objects: generateObjectLayout(round, bases, ids.length, gs)   // 依据本局真实基地分布与地图尺寸生成
       };
+      syncGridFromShared();
     }
     return;
   }
@@ -1579,7 +1683,7 @@ function drawStealHint() {
 /* ============================================================
  * FINAL RESULTS —— 独立 HTML/CSS 覆盖层（Premium Dark UI）
  * · 覆盖在 Canvas 上方，不透明深灰背景，文字高对比；
- * · 放大的 24×24 完整地图（正方形、约 92% 屏宽、与主画面一致的
+ * · 放大的完整地图（GRID×GRID，正方形、约 92% 屏宽、与主画面一致的
  *   商务灰倒角地砖风格）；
  * · 排行榜支持纵向滚动，排名/颜色/编号/总分一眼可读，自己高亮；
  * · PLAY AGAIN 固定在面板底部，不会被滚动内容遮挡。
@@ -2099,8 +2203,20 @@ function cellVisualColor(x, y, ownerId, target) {
 }
 
 function drawTiles() {
-  for (let y = 0; y < GRID; y++) {
-    for (let x = 0; x < GRID; x++) {
+  // 视口剔除：52×52 的大图只绘制可见范围（外扩 2 格防边缘闪动），
+  // 帧率与 24×24 时保持一致；可见格的绘制逻辑/视觉完全不变，
+  // 领地易主过渡（cellVisualColor）在格子重新可见时照常生效。
+  // 可见世界范围先按地图边界夹紧，再换算成格子区间 ——
+  // 地图比画布窄（整图可见）时覆盖全部格子，不丢边缘。
+  const cam = gameState.camera;
+  const vx0 = Math.max(0, cam.x), vx1 = Math.min(WORLD_W, cam.x + width);
+  const vy0 = Math.max(0, cam.y), vy1 = Math.min(WORLD_H, cam.y + height);
+  const x0 = Math.max(0, Math.floor(vx0 / CELL) - 2);
+  const y0 = Math.max(0, Math.floor(vy0 / CELL) - 2);
+  const x1 = Math.min(GRID - 1, Math.ceil(vx1 / CELL) + 2);
+  const y1 = Math.min(GRID - 1, Math.ceil(vy1 / CELL) + 2);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
       const cell = cellOwner(x, y);
       // 被占领格使用“主人当前颜色”（而非 cell.c 快照），保证颜色重分配后
       // 地砖、角色、基地、结算全部一致
@@ -2901,9 +3017,10 @@ function bindReady() {
 
     const p = gamePhase();
     if (p === 'ended') {
-      // PLAY AGAIN：新局号 + 清场（Object 布局在开赛时按新人数生成）
+      // PLAY AGAIN：新局号 + 清场（Object 布局与地图尺寸在开赛时按新人数生成）
       const round = gameRound();
       window.shared.game = { phase: 'lobby', round: round + 1, participants: [] };
+      syncGridFromShared();   // 回到最小地图，等下一局按新人数重新选择
       window.shared.cells = {};
       window.shared.objects = {};
       flashStatus('New Round · Waiting for Players!');
@@ -3121,7 +3238,7 @@ function bindPlayAgain() {
 /* ============================================================
  * MOVEMENT TRACES —— 比赛结束视觉系统（Minimalist Generative Art）
  * · ended 后：隐藏全部游戏 UI 与游戏世界，画布切到纯色深色背景，
- *   24×24 地图等比例完整映射到屏幕，只绘制所有参与者的真实移动轨迹
+ *   当前地图（26×26 ~ 52×52）等比例完整映射到屏幕，只绘制所有参与者的真实移动轨迹
  *   （沿格子中心、仅水平/垂直线段、各玩家本色、轻微透明叠加）；
  * · 先做短暂同步等待（吸收在途的轨迹事件），再把整局约 120 秒的
  *   移动历史按统一时间轴压缩成约 8 秒的绘制动画；动画结束后保留
@@ -3292,7 +3409,7 @@ function drawTracesScreen() {
   const tl = traceTimeline(players);
   const hasSegments = tl.segments > 0;
 
-  // 24×24 世界等比例映射进当前画布（不裁切、不拉伸，留边居中）
+  // 当前地图（GRID×GRID）等比例映射进画布（不裁切、不拉伸，留边居中）
   const s = Math.min(width / WORLD_W, height / WORLD_H);
   const ox = (width - WORLD_W * s) / 2;
   const oy = (height - WORLD_H * s) / 2;
@@ -3412,8 +3529,8 @@ let fatalInitError = null;
  * 保证不联机也能正常显示单机游戏画面。 */
 function initLocalState() {
   window.me = {
-    x: 12, y: 12, color: 0,            // 单机直接分配颜色 0（珊瑚红）与出生点
-    baseX: 12, baseY: 12,
+    x: gridCenter(), y: gridCenter(), color: 0,   // 单机直接分配颜色 0（珊瑚红）与出生点（地图中心）
+    baseX: gridCenter(), baseY: gridCenter(),
     carryingObject: null,
     delivered: 0,
     ready: false
@@ -3486,7 +3603,7 @@ function setup() {
             game: { phase: 'lobby', round: 0 }   // 赛制：lobby / countdown / running / ended
           },
           me: {
-            x: 12, y: 12, color: -1,    // color -1 = 未分配，连接后自动分配
+            x: gridCenter(), y: gridCenter(), color: -1,   // color -1 = 未分配，连接后自动分配；默认站在地图中心
             carryingObject: null,       // 携带的 Object ID（null = 空手）
             delivered: 0,               // 已交付数量（自己）
             ready: false                // 加入房间默认 Not Ready

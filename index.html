@@ -171,7 +171,7 @@
                 throw new Error('mqtt.min.js did not export the mqtt global');
               }
               status('mqtt.min.js loaded ✓', 'ok');
-              return loadScript('js/net.js?v=1');
+              return loadScript('js/net.js?v=2');
             })
             .then(function () {
               if (typeof netConnect !== 'function' || typeof netInit !== 'function') {
@@ -185,7 +185,7 @@
         })
         .then(function () {
           status('Loading sketch.js…');
-          return loadScript('sketch.js?v=17');
+          return loadScript('sketch.js?v=18');
         })
         .then(function () {
           sketchReady = true;

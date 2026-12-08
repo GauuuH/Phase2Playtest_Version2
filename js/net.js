@@ -113,6 +113,18 @@ function _traceSendLocal(round, seq, x, y, ts) {
 }
 window.netTraceSend = _traceSendLocal;
 
+/* 本局地图边长（轨迹坐标合法性检查用）：优先取共享状态 shared.game.gridSize
+ * （countdown 随参与者名单锁定、随 room-state 全量同步）；缺失时（刚连接、
+ * 尚未收到 game 快照）放宽到最大支持边长 64，配合局号过滤避免误丢合法
+ * 轨迹；收到快照后恢复精确校验。地图不再固定 24×24，坐标上限必须动态化。 */
+function _traceGridLimit() {
+  const g = window.shared && window.shared.game;
+  if (g && typeof g.gridSize === 'number' && g.gridSize >= 12 && g.gridSize <= 64) {
+    return Math.floor(g.gridSize);
+  }
+  return 64;
+}
+
 /* 应用一条远端轨迹事件：局号/字段校验 + 按 seq 去重；返回是否有变化 */
 function _applyTrace(msg) {
   if (!msg || msg.id === _myId) return false;
@@ -120,7 +132,8 @@ function _applyTrace(msg) {
   if (!isFinite(round) || round !== _traceRound) return false;   // 非本局数据：丢弃
   if (typeof msg.seq !== 'number' || typeof msg.x !== 'number' || typeof msg.y !== 'number') return false;
   const x = Math.floor(msg.x), y = Math.floor(msg.y);
-  if (x < 0 || x > 23 || y < 0 || y > 23) return false;
+  const limit = _traceGridLimit();
+  if (x < 0 || x >= limit || y < 0 || y >= limit) return false;   // 越界（非本局地图尺寸）：丢弃
   const all = _traceEnsureStore();
   const r = all[round] || (all[round] = {});
   const id = String(msg.id);
@@ -303,6 +316,7 @@ function _snapshotGame() {
     readyAt: g.readyAt,
     participants: g.participants,
     bases: g.bases,
+    gridSize: g.gridSize,   // 本局地图边长（countdown 锁定，随 room-state 同步）
     objects: g.objects
   };
 }
