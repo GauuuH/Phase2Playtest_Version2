@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Movement Scheduler Logic Test</title>
+<style>
+  body { background:#171b22; color:#d7dde8; font:14px/1.5 monospace; padding:20px; }
+  h1 { font-size:18px; color:#ffe18c; }
+  h2 { font-size:14px; color:#9fb2ff; margin-top:18px; }
+  table { border-collapse:collapse; margin-top:8px; }
+  td, th { border:1px solid #343a43; padding:4px 10px; text-align:left; }
+  th { background:#22272f; color:#ffe18c; }
+  .pass { color:#7ee787; }
+  .fail { color:#ff7878; font-weight:bold; }
+  .note { color:#8a93a3; }
+</style>
+</head>
+<body>
+<h1>DECIDER · Movement Scheduler Logic Test</h1>
+<p class="note">Runs the exact scheduler core copied from sketch.js (single global cadence + fair
+dual-axis arbitration) against a deterministic 60 fps virtual clock. No p5 / no network needed.
+Open this file in any browser — results are printed below and in the console.</p>
+<div id="out"></div>
+<script>
+'use strict';
+
+/* ============================================================
+ * 调度核心 —— 与 sketch.js 完全一致的逻辑副本（测试专用）
+ * 对应文件位置：sketch.js 的 moveMe / moveInput / tryMoveAxis / updateMovement。
+ * 若 sketch.js 中该段有改动，请同步更新这里的副本。
+ * ============================================================ */
+const MOVE_INTERVAL_EMPTY = 180;   // 空手：全局移动间隔（ms）
+const MOVE_INTERVAL_CARRY = 250;   // 携带 Object：全局移动间隔（ms）
+
+function createSim() {
+  const S = {
+    clock: 0,                 // 虚拟时钟（相当于 p5 millis()）
+    carrying: false,          // 相当于 me.carryingObject
+    walls: { h: false, v: false },
+    moveInput: {
+      hDir: 0, vDir: 0,
+      lastAxis: 'v',
+      lastMoveAt: 0,
+      hPulse: false, vPulse: false
+    },
+    moves: [], hMoves: [], vMoves: []
+  };
+  const record = (axis) => {
+    S.moves.push({ axis: axis, t: S.clock });
+    (axis === 'h' ? S.hMoves : S.vMoves).push(S.clock);
+  };
+
+  /* —— moveMe（sketch.js 同款：全局节奏闸门，成功才推进计时） —— */
+  S.moveMe = function (dx, dy) {
+    const interval = S.carrying ? MOVE_INTERVAL_CARRY : MOVE_INTERVAL_EMPTY;
+    if (S.clock - S.moveInput.lastMoveAt < interval) return false;   // 冷却：不改任何状态
+    if (dx !== 0 && S.walls.h) return false;                         // 顶墙：不消耗节奏
+    if (dy !== 0 && S.walls.v) return false;
+    if (dx === 0 && dy === 0) return false;
+    S.moveInput.lastMoveAt = S.clock;                                // 成功才推进
+    record(dx !== 0 ? 'h' : 'v');
+    return true;
+  };
+
+  /* —— tryMoveAxis（sketch.js 同款：成功才更新交替状态） —— */
+  S.tryMoveAxis = function (axis) {
+    const moved = axis === 'h' ? S.moveMe(S.moveInput.hDir, 0) : S.moveMe(0, S.moveInput.vDir);
+    if (moved) S.moveInput.lastAxis = axis;
+    return moved;
+  };
+
+  /* —— updateMovement（sketch.js 同款：单轴直走 / 双轴公平交替 + 可插队一次） —— */
+  S.frame = function (hDir, vDir) {
+    S.clock += 1000 / 60;    // 60 fps 虚拟帧
+    const mi = S.moveInput;
+    if (hDir !== mi.hDir) { mi.hDir = hDir; if (hDir !== 0) mi.hPulse = true; }
+    if (vDir !== mi.vDir) { mi.vDir = vDir; if (vDir !== 0) mi.vPulse = true; }
+    if (mi.hDir === 0 && mi.vDir === 0) return;
+    const interval = S.carrying ? MOVE_INTERVAL_CARRY : MOVE_INTERVAL_EMPTY;
+    if (S.clock - mi.lastMoveAt < interval) return;   // 全局闸门：未到点不调度
+    const hOn = mi.hDir !== 0, vOn = mi.vDir !== 0;
+    let pick;
+    if (hOn && !vOn) pick = 'h';
+    else if (!hOn && vOn) pick = 'v';
+    else if (mi.hPulse && mi.lastAxis !== 'h') pick = 'h';
+    else if (mi.vPulse && mi.lastAxis !== 'v') pick = 'v';
+    else pick = mi.lastAxis === 'h' ? 'v' : 'h';
+    let moved = S.tryMoveAxis(pick);
+    if (!moved) {
+      const other = pick === 'h' ? 'v' : 'h';
+      if (other === 'h' ? hOn : vOn) moved = S.tryMoveAxis(other);
+    }
+    if (moved) { mi.hPulse = false; mi.vPulse = false; }
+  };
+  return S;
+}
+
+/* ============================================================
+ * 测试工具
+ * ============================================================ */
+function run(sim, ms, phase) {
+  const frames = Math.round(ms / (1000 / 60));
+  for (let i = 0; i < frames; i++) phase(sim, i);
+}
+function gaps(times) {
+  const g = [];
+  for (let i = 1; i < times.length; i++) g.push(times[i] - times[i - 1]);
+  return g;
+}
+function stats(times) {
+  if (times.length === 0) return { n: 0, mean: null, max: null };
+  const g = gaps(times);
+  return {
+    n: times.length,
+    mean: g.reduce((a, b) => a + b, 0) / g.length,
+    max: Math.max.apply(null, g)
+  };
+}
+const results = [];
+function check(name, cond, detail) {
+  results.push({ name: name, ok: !!cond, detail: detail || '' });
+}
+
+/* ============================================================
+ * 场景 1-10
+ * ============================================================ */
+const S1 = createSim(); run(S1, 5000, () => S1.frame(1, 0));
+let st = stats(S1.hMoves);
+check('1. 空手·仅横向 ≈180ms/格', st.n >= 26 && st.n <= 29 && st.mean >= 180 && st.mean <= 200,
+  'H=' + st.n + ' mean=' + st.mean.toFixed(0) + 'ms max=' + st.max.toFixed(0) + 'ms');
+
+const S2 = createSim(); run(S2, 5000, () => S2.frame(0, 1));
+st = stats(S2.vMoves);
+check('2. 空手·仅纵向 ≈180ms/格', st.n >= 26 && st.n <= 29 && st.mean >= 180 && st.mean <= 200,
+  'V=' + st.n + ' mean=' + st.mean.toFixed(0) + 'ms max=' + st.max.toFixed(0) + 'ms');
+
+const S3 = createSim(); run(S3, 5000, () => S3.frame(1, 1));
+st = stats(S3.moves.map(m => m.t));
+const s3h = stats(S3.hMoves), s3v = stats(S3.vMoves);
+check('3. 空手·双轴：总步频=单轴 + 均匀交替',
+  st.mean >= 180 && st.mean <= 200 && Math.abs(s3h.n - s3v.n) <= 1 &&
+  s3h.mean >= 340 && s3h.mean <= 390 && s3v.mean >= 340 && s3v.mean <= 390,
+  'total=' + S3.moves.length + ' totalGap=' + st.mean.toFixed(0) + 'ms | H=' + s3h.n + '@' + s3h.mean.toFixed(0) + 'ms V=' + s3v.n + '@' + s3v.mean.toFixed(0) + 'ms');
+
+const S4 = createSim(); S4.carrying = true; run(S4, 5000, () => S4.frame(1, 0));
+st = stats(S4.hMoves);
+check('4. 携带·仅横向 ≈250ms/格', st.n >= 18 && st.n <= 21 && st.mean >= 250 && st.mean <= 270,
+  'H=' + st.n + ' mean=' + st.mean.toFixed(0) + 'ms max=' + st.max.toFixed(0) + 'ms');
+
+const S5 = createSim(); S5.carrying = true; run(S5, 5000, () => S5.frame(0, 1));
+st = stats(S5.vMoves);
+check('5. 携带·仅纵向 ≈250ms/格（与横向同速，不单独惩罚轴）',
+  st.n >= 18 && st.n <= 21 && st.mean >= 250 && st.mean <= 270,
+  'V=' + st.n + ' mean=' + st.mean.toFixed(0) + 'ms max=' + st.max.toFixed(0) + 'ms');
+
+const S6 = createSim(); S6.carrying = true; run(S6, 5000, () => S6.frame(1, 1));
+st = stats(S6.moves.map(m => m.t));
+const s6h = stats(S6.hMoves), s6v = stats(S6.vMoves);
+check('6. 携带·双轴 5 秒：总步频=单轴 + 均匀交替 + 无单轴饥饿',
+  st.mean >= 250 && st.mean <= 270 && Math.abs(s6h.n - s6v.n) <= 1 &&
+  s6h.max <= 620 && s6v.max <= 620,
+  'total=' + S6.moves.length + ' totalGap=' + st.mean.toFixed(0) + 'ms | H=' + s6h.n + '@' + s6h.mean.toFixed(0) + 'ms(max ' + s6h.max.toFixed(0) + ') V=' + s6v.n + '@' + s6v.mean.toFixed(0) + 'ms(max ' + s6v.max.toFixed(0) + ')');
+
+const S7 = createSim(); S7.carrying = true;
+let hDir = 1; const flips = [];
+run(S7, 5000, (s, i) => {
+  if (i > 0 && i % 12 === 0) { hDir = -hDir; flips.push(S7.clock); }   // 每 200ms 反向
+  S7.frame(hDir, 1);
+});
+let worstResp = 0;
+for (const f of flips) {
+  const first = S7.hMoves.find(x => x >= f - 1);
+  if (first != null && first - f > worstResp) worstResp = first - f;
+}
+check('7. 携带·H 每 200ms 反向 + V 按住：换向有响应且 V 不被饿死',
+  worstResp <= 620 && S7.vMoves.length >= 8,
+  'flips=' + flips.length + ' worst H-response=' + worstResp.toFixed(0) + 'ms | H=' + S7.hMoves.length + ' V=' + S7.vMoves.length + '/5s');
+
+const S8 = createSim(); S8.carrying = true; S8.walls.h = true;
+run(S8, 5000, () => S8.frame(1, 1));
+const s8v = stats(S8.vMoves);
+check('8. 携带·H 持续撞墙：V 保持全速（撞墙不阻塞另一轴）',
+  S8.hMoves.length === 0 && s8v.n >= 18 && s8v.mean >= 250 && s8v.mean <= 270 && s8v.max <= 300,
+  'H=' + S8.hMoves.length + ' V=' + s8v.n + ' mean=' + s8v.mean.toFixed(0) + 'ms max=' + s8v.max.toFixed(0) + 'ms');
+
+const S9 = createSim();
+run(S9, 2000, () => S9.frame(1, 1));   // 空手斜向
+S9.carrying = true;                     // 拾取 Object
+run(S9, 2000, () => S9.frame(1, 1));    // 携带斜向
+S9.carrying = false;                    // 交付 Object
+run(S9, 1000, () => S9.frame(1, 1));    // 恢复空手
+const seg = [[0, 2000], [2000, 4000], [4000, 5000]].map(r => stats(S9.moves.filter(m => m.t >= r[0] && m.t < r[1]).map(m => m.t)));
+const allG = gaps(S9.moves.map(m => m.t));
+const minGap = Math.min.apply(null, allG), maxGap = Math.max.apply(null, allG);
+const noBurst = allG.every(g => g >= 179);
+check('9. 拾取后立即继续斜向：节奏 180→250 无缝切换，无停顿/无突进',
+  seg[0].mean >= 180 && seg[0].mean <= 200 && seg[1].mean >= 250 && seg[1].mean <= 270 &&
+  seg[2].mean >= 180 && seg[2].mean <= 200 && noBurst,
+  'empty=' + seg[0].mean.toFixed(0) + 'ms → carry=' + seg[1].mean.toFixed(0) + 'ms → empty=' + seg[2].mean.toFixed(0) + 'ms | 全程 minGap=' + minGap.toFixed(0) + 'ms maxGap=' + maxGap.toFixed(0) + 'ms');
+check('10. 交付后恢复空手 ≈180ms 节奏', seg[2].mean >= 180 && seg[2].mean <= 200,
+  'post-deliver mean=' + seg[2].mean.toFixed(0) + 'ms');
+
+/* 全程不变式：任何一帧最多一步（不跳格/不双动） */
+const SInv = createSim(); SInv.carrying = true;
+run(SInv, 5000, () => SInv.frame(1, 1));
+let doubleFrame = 0;
+for (let i = 1; i < SInv.moves.length; i++) {
+  if (SInv.moves[i].t === SInv.moves[i - 1].t) doubleFrame++;
+}
+check('不变式：每帧至多一步（不跳格、不双动）', doubleFrame === 0, 'same-frame double moves: ' + doubleFrame);
+
+/* ============================================================
+ * 输出
+ * ============================================================ */
+let html = '<h2>Results</h2><table><tr><th>#</th><th>Scenario</th><th>Detail</th></tr>';
+results.forEach((r, i) => {
+  html += '<tr><td class="' + (r.ok ? 'pass' : 'fail') + '">' + (i + 1) + ' · ' + (r.ok ? 'PASS' : 'FAIL') +
+    '</td><td>' + r.name + '</td><td class="note">' + r.detail + '</td></tr>';
+});
+html += '</table>';
+const pass = results.filter(r => r.ok).length;
+html += '<h2>' + pass + '/' + results.length + ' scenarios passed</h2>';
+document.getElementById('out').innerHTML = html;
+console.log(results);
+</script>
+</body>
+</html>
