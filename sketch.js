@@ -195,6 +195,17 @@ const MOVE_SMOOTH_K = 16;   // 玩家视觉位置追赶速率（1/s），约 90%
 const CAM_SMOOTH_K  = 24;   // 摄像机平滑速率（1/s）：紧贴视觉坐标（≈ 96ms 收敛 90%），
                             // 连续移动稳态滞后 ≈ v/k ≈ 9px，无明显追逐感、无抖动
 
+/* ---------------- 角色贴图（像素小人：所有玩家共用三张图，各染自己的玩家色） ---------------- */
+const CHAR_BODY = [255, 0, 255];        // 预处理时填入的“身体标记色”，运行时替换为玩家色
+const CHAR_SIZE = CELL * 0.92;          // 贴图边长（等比缩放，整图放进一格内）
+const CHAR_FEET_OFFSET = -CELL * 0.13;  // 脚部对齐影子位置的垂直偏移
+const CHAR_POSE_EPS = 0.25;             // 横向位移阈值（px/帧），低于视为静止 → idle
+let charImgIdle = null;                 // 三张贴图（preload 加载，失败不致命）
+let charImgLeft = null;
+let charImgRight = null;
+const charTintCache = new Map();        // 'pose:colorIdx' -> 染好玩家色的 p5.Image
+const lastSelfRender = { x: 0, y: 0 };  // 本机角色上一帧视觉坐标（朝向判定）
+
 /* ---------------- 联机配置（SharedRoom / MQTT，实现见 js/net.js） ---------------- */
 const SHARE_CONFIG = {
   room: 'GRIDWALKER'   // 房间名：同一房间的手机互相可见（?room= URL 参数可覆盖）
@@ -631,6 +642,8 @@ function applyMyBase() {
     me.y = b.y;
     gameState.render.x = (b.x + 0.5) * CELL;
     gameState.render.y = (b.y + 0.5) * CELL;
+    lastSelfRender.x = gameState.render.x;   // 同步朝向判定基准
+    lastSelfRender.y = gameState.render.y;
     snapCameraToPlayer();   // 摄像机随落位立即到位，不跨图滑行
   }
 }
@@ -701,6 +714,8 @@ function resetMyPlayer() {
   // 视觉坐标直接落位到基地（回基地不跨图滑行），摄像机同步立即到位
   gameState.render.x = (me.baseX != null ? me.baseX : me.x) * CELL + CELL / 2;
   gameState.render.y = (me.baseY != null ? me.baseY : me.y) * CELL + CELL / 2;
+  lastSelfRender.x = gameState.render.x;   // 同步朝向判定基准，避免落位瞬间误判
+  lastSelfRender.y = gameState.render.y;
   snapCameraToPlayer();
 }
 
@@ -2057,12 +2072,55 @@ function colorOf(i) {
   return PALETTE[typeof i === 'number' && i >= 0 && i < PALETTE.length ? i : 0];
 }
 
+/* ============================================================
+ * 角色贴图渲染 —— 三张像素小人共用，身体染成各自的玩家色
+ *   · preload() 加载三张底图（assets/characters/*.png，失败退回圆形兜底）；
+ *   · charImageFor() 按 (pose, 颜色) 缓存染好的副本：只替换身体标记色
+ *     CHAR_BODY，黑描边 / 白脸 / 透明背景原样保留；
+ *   · 朝向（纯视觉，不动任何同步数据）：按视觉坐标横向位移判断——
+ *     左移 walk_left、右移 walk_right、上下/静止 idle；
+ *   · noSmooth()（setup 内）→ 最近邻采样，保持像素风锐利。
+ * ============================================================ */
+
+/* 指定朝向 + 玩家颜色下标的角色贴图（缓存；底图缺失/未加载完 → null） */
+function charImageFor(pose, colorIdx) {
+  const base = pose === 'left' ? charImgLeft : (pose === 'right' ? charImgRight : charImgIdle);
+  if (!base || !base.width) return null;
+  const idx = ((colorIdx % PALETTE.length) + PALETTE.length) % PALETTE.length;
+  const key = pose + ':' + idx;
+  let img = charTintCache.get(key);
+  if (img) return img;
+  img = base.get();          // 复制副本染色，不改动加载的底图
+  img.loadPixels();
+  const p = img.pixels;
+  const col = PALETTE[idx];
+  for (let i = 0; i < p.length; i += 4) {
+    if (p[i + 3] < 128) continue;   // 透明背景保持透明
+    if (p[i] === CHAR_BODY[0] && p[i + 1] === CHAR_BODY[1] && p[i + 2] === CHAR_BODY[2]) {
+      p[i] = col[0]; p[i + 1] = col[1]; p[i + 2] = col[2];   // 身体 → 玩家色
+    }
+  }
+  img.updatePixels();
+  charTintCache.set(key, img);
+  return img;
+}
+
+/* 本机角色朝向：按视觉坐标横向位移判断（不动任何游戏逻辑） */
+function selfPose() {
+  const dx = gameState.render.x - lastSelfRender.x;
+  lastSelfRender.x = gameState.render.x;
+  lastSelfRender.y = gameState.render.y;
+  if (dx < -CHAR_POSE_EPS) return 'left';
+  if (dx > CHAR_POSE_EPS) return 'right';
+  return 'idle';
+}
+
 // 渲染自己（me）+ 所有在线玩家（guests，由 net.js 自动维护）
 // 全部使用视觉坐标（本机 gameState.render，guests 的 g.rx/g.ry）
 function drawPlayers() {
   drawOnePlayer(
     gameState.render.x, gameState.render.y,
-    colorOf(me.color), me.carryingObject, me.color, true
+    colorOf(me.color), me.carryingObject, me.color, true, selfPose()
   );
 
   const gs = window.guests || [];
@@ -2070,21 +2128,31 @@ function drawPlayers() {
     // 新玩家还没完成颜色分配（color 仍为 -1）时不画，避免灰圈闪烁
     if (typeof g.color !== 'number' || g.color < 0) continue;
     if (typeof g.rx !== 'number') { g.rx = (g.x + 0.5) * CELL; g.ry = (g.y + 0.5) * CELL; }
-    drawOnePlayer(g.rx, g.ry, colorOf(g.color), g.carryingObject, g.color, false);
+    // 朝向（纯视觉）：按该玩家视觉坐标横向位移判断（g.px 为本机字段，不进同步）
+    const gdx = g.rx - (typeof g.px === 'number' ? g.px : g.rx);
+    g.px = g.rx;
+    const pose = gdx < -CHAR_POSE_EPS ? 'left' : (gdx > CHAR_POSE_EPS ? 'right' : 'idle');
+    drawOnePlayer(g.rx, g.ry, colorOf(g.color), g.carryingObject, g.color, false, pose);
   }
 }
 
-function drawOnePlayer(cx, cy, col, objId, colorIdx, isSelf) {
+function drawOnePlayer(cx, cy, col, objId, colorIdx, isSelf, pose) {
   // 影子
   noStroke();
   fill(0, 0, 0, 60);
   ellipse(cx, cy + CELL * 0.3, CELL * 0.72, CELL * 0.26);
 
-  // 角色：彩色圆形（自己描边更醒目）
-  fill(col);
-  stroke(255, 255, 255, isSelf ? 255 : 180);
-  strokeWeight(isSelf ? 3 : 2);
-  circle(cx, cy, CELL * 0.66);
+  // 角色：像素小人贴图（身体染成玩家色；贴图缺失/未加载完时退回彩色圆形）
+  const charImg = charImageFor(pose || 'idle', colorIdx);
+  if (charImg) {
+    imageMode(CENTER);
+    image(charImg, cx, cy + CHAR_FEET_OFFSET, CHAR_SIZE, CHAR_SIZE);
+  } else {
+    fill(col);
+    stroke(255, 255, 255, isSelf ? 255 : 180);
+    strokeWeight(isSelf ? 3 : 2);
+    circle(cx, cy, CELL * 0.66);
+  }
 
   // 携带 Object 的高亮光环：金色脉冲圈 + 向外扩散的波纹（全体玩家可见，
   // 明确标示该玩家处于可以被 Steal 的状态）
@@ -2675,6 +2743,13 @@ function initLocalState() {
   };
 }
 
+/* p5 预加载：三张角色贴图（加载失败不致命，drawOnePlayer 自动退回彩色圆形） */
+function preload() {
+  try { charImgIdle = loadImage('assets/characters/idle.png?v=1'); } catch (e) { charImgIdle = null; }
+  try { charImgLeft = loadImage('assets/characters/walk_left.png?v=1'); } catch (e) { charImgLeft = null; }
+  try { charImgRight = loadImage('assets/characters/walk_right.png?v=1'); } catch (e) { charImgRight = null; }
+}
+
 function setup() {
   // 启动标记：index.html 的加载器据此判断 setup() 已执行，避免重复创建 p5 实例
   window.__gameStarted = true;
@@ -2732,6 +2807,7 @@ function setup() {
     const canvas = createCanvas(holder.clientWidth, holder.clientHeight);
     canvas.parent(holder);
     textFont('monospace');
+    noSmooth();   // 像素小人用最近邻采样，保持像素风锐利（矢量图形/文字不受影响）
     window.__gameCanvas = canvas.elt;
   } catch (err) {
     fatalInitError = 'Canvas creation failed · ' + (err && err.message ? err.message : err);
@@ -2753,6 +2829,8 @@ function setup() {
   try {
     gameState.render.x = (me.x + 0.5) * CELL;
     gameState.render.y = (me.y + 0.5) * CELL;
+    lastSelfRender.x = gameState.render.x;   // 朝向判定基准（避免首帧误判）
+    lastSelfRender.y = gameState.render.y;
     snapCameraToPlayer();
   } catch (err) {
     reportInitError('camera', err);
