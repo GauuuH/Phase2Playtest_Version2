@@ -120,18 +120,23 @@
  *     同 key 覆盖 + 局号去重（每台设备每个局号只重置/锁定一次），
  *     最终都收敛到同一份 game 状态。
  *
- * ── Object 布局（动态数量，见 OBJECT_COUNT_FOR） ──
+ * ── Object 布局（动态数量 + 公平性约束随机，见 generateObjectLayout） ──
  *   · 数量按本局参与者人数查表（2~13 个），比赛开始时生成并写入
  *     shared.game.objects（同一局所有设备看到完全相同的 id/emoji/坐标）；
- *   · 位置由共享状态决定（发起设备用带种子的 PRNG 生成），绝不由
- *     每台手机各自随机；PLAY AGAIN 后按新人数重新生成；
+ *   · 位置依据本局真实基地分配（bases）生成：不落入/不紧贴任何基地，
+ *     Object 之间保持最小间距；多份候选布局按「各玩家到最近 Object 的
+ *     曼哈顿距离」公平性择优后随机挑选 —— 减少初始获取机会差距，且每局不同；
+ *   · 所有设备用同一确定性算法（种子 = 局号 + 基地分布）生成同一布局，
+ *     并随 running 写入共享状态，绝不由每台手机各自随机；
+ *     PLAY AGAIN 后按新基地/人数重新生成；
  *   · Emoji 仅作视觉：id → OBJECT_EMOJIS 下标映射，不进入同步逻辑。
  *
  * ── 操作方式（手机） ──
- *   · Swipe：画面上滑/下滑，每次移动一格
+ *   · Swipe & Hold：按住屏幕向上/向下滑动 → 纵向持续移动（松开立即停止）；
+ *     与左右倾斜可同时生效（斜向移动），双轴同时输入不会加快总步频
  *   · Tilt ：左右倾斜横向移动（死区 + 定间隔），权限自动请求、
  *            以首次读数自动校准中立角（无 CALIBRATE 按钮）
- *   · Two-Finger Tap：抢夺其他玩家携带的 Object
+ *   · Two-Finger Tap：抢夺其他玩家携带的 Object（不会被误判为滑动）
  *   · JOIN / READY：加入房间 / 切换准备状态（同时也是传感器授权入口）
  * ── 操作方式（桌面调试） ──
  *   · 方向键 / WASD
@@ -178,8 +183,9 @@ const WORLD_H = GRID * CELL;  // 地图总高 960px（大于手机屏幕）
 
 /* ---------------- 操作配置 ---------------- */
 const SWIPE_DIST   = 30;    // 滑动判定距离（px）
+const SWIPE_IN_DIST = 18;   // 滑动返回阈值（px，迟滞）：按住时手指退回该距离内 → 纵向暂停
 const TILT_DEADZONE = 5;    // 倾斜死区（°），防止手抖误触发
-const TILT_INTERVAL = 180;  // 倾斜越过死区后的固定移动间隔（ms），配合平滑动画更自然
+const TILT_INTERVAL = 180;  // 单轴连续移动的固定间隔（ms）：倾斜越过死区 / 按住滑动越过阈值后
 const TILT_SIGN = 1;        // 个别设备若左右方向颠倒，改成 -1
 
 /* ---------------- 赛制配置 ---------------- */
@@ -191,9 +197,10 @@ const READY_COUNTDOWN_MS = 3000;   // 全员就绪后的统一开赛倒计时（
 const READY_MIN_PLAYERS = 2;       // 联机模式至少 2 人才能开始
 
 /* ---------------- 移动平滑（视觉坐标，逻辑坐标仍是整数格） ---------------- */
-const MOVE_SMOOTH_K = 16;   // 玩家视觉位置追赶速率（1/s），约 90% 收敛 ≈ 145ms
-const CAM_SMOOTH_K  = 24;   // 摄像机平滑速率（1/s）：紧贴视觉坐标（≈ 96ms 收敛 90%），
-                            // 连续移动稳态滞后 ≈ v/k ≈ 9px，无明显追逐感、无抖动
+const MOVE_SMOOTH_K = 20;   // 玩家视觉位置追赶速率（1/s），约 90% 收敛 ≈ 115ms，
+                            // 连续走格（180ms/格）时视觉位置紧跟逻辑格，步间过渡更连贯
+const CAM_SMOOTH_K  = 28;   // 摄像机平滑速率（1/s）：紧贴视觉坐标（≈ 82ms 收敛 90%），
+                            // 连续移动稳态滞后 ≈ v/k ≈ 8px，无明显追逐感、无抖动
 
 /* ---------------- 角色贴图（像素小人：所有玩家共用三张图，各染自己的玩家色） ---------------- */
 const CHAR_BODY = [255, 0, 255];        // 预处理时填入的“身体标记色”，运行时替换为玩家色
@@ -295,28 +302,259 @@ function mulberry32(seed) {
   };
 }
 
-/* 生成一局 Object 布局：数量查表；位置在地图中部区域（x,y ∈ [3,20]，
- * 天然避开四周出生点）随机取不重叠格子。结果写入 shared.game.objects，
- * 所有设备读取同一份布局，绝不各自随机。 */
-function generateObjectLayout(round, playerCount) {
+/* ============================================================
+ * Object 布局生成 —— 公平性约束的随机布局
+ * · 数量仍按本局参与人数查表（objectCountFor，2~13 个）；
+ * · 位置依据本局真实基地分配（bases）生成：所有基地 6 格及其
+ *   紧邻格（曼哈顿距离 ≤ OBJ_BASE_CLEAR）禁止生成；
+ * · Object 之间保持最小曼哈顿距离（OBJ_MIN_DIST），避免扎堆；
+ * · 每局采样多份候选布局，按「各玩家到最近 Object 的曼哈顿距离」
+ *   公平性排序（差距小优先 → 最远距离小优先 → Object 间距大优先），
+ *   在最优差距 + 容差内的候选中随机取一份 —— 公平且保留随机性，
+ *   且每局位置不同；
+ * · 种子 = 局号 + 基地坐标：同一局所有设备算出完全相同的布局，
+ *   并随 running 一起写入 shared.game.objects（权威状态），
+ *   绝不由每台设备各自随机；
+ * · Object 仍是公共资源：不按玩家固定分配，拾取/携带/抢夺/交付/计分规则不变。
+ * ============================================================ */
+const OBJ_MIN_DIST   = 6;   // Object 间最小曼哈顿距离（避免多个 Object 挤在一起）
+const OBJ_BASE_CLEAR = 1;   // 与基地 6 格的最近曼哈顿距离（不落入 / 不紧贴基地）
+const OBJ_CANDIDATES = 128; // 每局候选布局数量
+const OBJ_SPREAD_TOL = 1;   // 公平性容差（格）：在最优差距 +1 格内随机挑选，保留随机性
+
+/* 曼哈顿距离（格子路径距离） */
+function manhattanDist(a, b) {
+  return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+}
+
+/* 基地锚点列表（按玩家 ID 字典序 → 所有设备同一顺序） */
+function baseAnchors(bases) {
+  const anchors = [];
+  if (bases && typeof bases === 'object') {
+    const ids = Object.keys(bases).sort();
+    for (const id of ids) {
+      const b = bases[id];
+      if (b && typeof b.x === 'number' && typeof b.y === 'number') {
+        anchors.push({ x: b.x, y: b.y });
+      }
+    }
+  }
+  return anchors;
+}
+
+function generateObjectLayout(round, bases, playerCount) {
   const count = objectCountFor(playerCount);
-  const rng = mulberry32(((round * 7919 + playerCount * 131) | 0) >>> 0);
-  const cands = [];
-  for (let y = 3; y <= 20; y++) {
-    for (let x = 3; x <= 20; x++) cands.push({ x: x, y: y });
+  const anchors = baseAnchors(bases);
+
+  // 种子混合局号与基地分布：同一局一致、不同局必然不同
+  let seed = ((Math.floor(round) * 7919 + anchors.length * 131) | 0) >>> 0;
+  for (const a of anchors) {
+    seed = (Math.imul(seed, 33) ^ (a.x * 24 + a.y)) >>> 0;
   }
-  const objs = [];
-  for (let i = 0; i < count && i < cands.length; i++) {
-    const j = i + Math.floor(rng() * (cands.length - i));
-    const t = cands[i]; cands[i] = cands[j]; cands[j] = t;
-    objs.push({
-      id: 'o' + (i + 1),
-      emoji: OBJECT_EMOJIS[i % OBJECT_EMOJIS.length],
-      x: cands[i].x,
-      y: cands[i].y
+  const rng = mulberry32(seed);
+
+  // 候选格子：排除所有基地 6 格及其紧邻格；无基地信息（异常兜底）时
+  // 退回旧逻辑的中部区域（x,y ∈ [3,20]，天然避开四周出生点）
+  const blocked = new Set();
+  for (const a of anchors) {
+    for (const c of baseCellsFor(a)) {
+      for (let dy = -OBJ_BASE_CLEAR; dy <= OBJ_BASE_CLEAR; dy++) {
+        for (let dx = -OBJ_BASE_CLEAR; dx <= OBJ_BASE_CLEAR; dx++) {
+          const x = c.x + dx, y = c.y + dy;
+          if (x >= 0 && x < GRID && y >= 0 && y < GRID) blocked.add(x + ',' + y);
+        }
+      }
+    }
+  }
+  const allowed = [];
+  for (let y = 0; y < GRID; y++) {
+    for (let x = 0; x < GRID; x++) {
+      if (blocked.has(x + ',' + y)) continue;
+      if (anchors.length === 0 && (x < 3 || x > 20 || y < 3 || y > 20)) continue;
+      allowed.push({ x: x, y: y });
+    }
+  }
+
+  // 采样一份候选布局：洗牌后贪心选取，满足两两最小距离；失败返回 null（放宽重试）
+  function sampleLayout(minDist) {
+    const cells = allowed.slice();
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+    }
+    const picked = [];
+    for (const c of cells) {
+      let ok = true;
+      for (const p of picked) {
+        if (manhattanDist(c, p) < minDist) { ok = false; break; }
+      }
+      if (ok) {
+        picked.push(c);
+        if (picked.length >= count) return picked;
+      }
+    }
+    return null;
+  }
+
+  // 最远点采样：尽量把 Object 摊开到整张地图（含靠近边缘的位置），
+  // 生成「分散式」候选 —— 对四周基地的公平距离更容易达到
+  function sampleLayoutFPS(minDist) {
+    const cells = allowed.slice();
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+    }
+    const picked = [cells[0]];
+    let guard = 0;
+    while (picked.length < count && guard++ < cells.length * 4) {
+      // 从随机子集中挑「到已选 Object 最小距离」最大的格子（并列随机）
+      const subsetSize = Math.min(cells.length, 32);
+      let best = null, bestScore = -1;
+      const used = new Set();
+      for (let k = 0; k < subsetSize; k++) {
+        let i;
+        do { i = Math.floor(rng() * cells.length); } while (used.has(i) && used.size < cells.length);
+        if (used.has(i)) continue;
+        used.add(i);
+        const c = cells[i];
+        let tooClose = false, m = Infinity;
+        for (const p of picked) {
+          const d = manhattanDist(c, p);
+          if (d < minDist) { tooClose = true; break; }
+          if (d < m) m = d;
+        }
+        if (tooClose) continue;
+        if (m > bestScore) { bestScore = m; best = c; }
+      }
+      if (!best) break;
+      picked.push(best);
+    }
+    return picked.length === count ? picked : null;
+  }
+
+  // 公平性引导采样：逐个放 Object，每步从随机子集中挑「使各玩家到最近
+  // Object 距离的差距最小」的格子 —— 直接产出公平候选（保持随机子集与
+  // 并列随机，布局仍具多样性）
+  function sampleLayoutFair(minDist) {
+    const picked = [];
+    const best = anchors.map(() => Infinity);   // 各玩家当前最近 Object 距离
+    const cells = allowed.slice();
+    let guard = 0;
+    while (picked.length < count && guard++ < cells.length * 6) {
+      const subsetSize = Math.min(cells.length, 24);
+      const used = new Set();
+      let bestC = null, bestSpread = Infinity, bestWorst = Infinity, bestGap = -1;
+      for (let k = 0; k < subsetSize; k++) {
+        let i;
+        do { i = Math.floor(rng() * cells.length); } while (used.has(i) && used.size < cells.length);
+        if (used.has(i)) continue;
+        used.add(i);
+        const c = cells[i];
+        let tooClose = false, gap = Infinity;
+        for (const p of picked) {
+          const d = manhattanDist(c, p);
+          if (d < minDist) { tooClose = true; break; }
+          if (d < gap) gap = d;
+        }
+        if (tooClose) continue;
+        let mn = Infinity, mx = -Infinity;
+        for (let a = 0; a < anchors.length; a++) {
+          const d = Math.min(best[a], manhattanDist(anchors[a], c));
+          if (d < mn) mn = d;
+          if (d > mx) mx = d;
+        }
+        const spread = mx - mn;
+        if (spread < bestSpread ||
+            (spread === bestSpread && (mx < bestWorst || (mx === bestWorst && gap > bestGap)))) {
+          bestSpread = spread; bestWorst = mx; bestGap = gap; bestC = c;
+        }
+      }
+      if (!bestC) break;
+      picked.push(bestC);
+      for (let a = 0; a < anchors.length; a++) {
+        const d = manhattanDist(anchors[a], bestC);
+        if (d < best[a]) best[a] = d;
+      }
+    }
+    return picked.length === count ? picked : null;
+  }
+
+  // 公平性统计：各玩家到最近 Object 的曼哈顿距离 → 差距 / 最远 / 总和 + Object 间最小距离
+  function layoutStats(cells) {
+    const ds = anchors.map((a) => {
+      let best = Infinity;
+      for (const c of cells) {
+        const d = manhattanDist(a, c);
+        if (d < best) best = d;
+      }
+      return best;
     });
+    let spread = 0, worst = 0, sum = 0, objMin = Infinity;
+    for (const d of ds) { sum += d; if (d > worst) worst = d; }
+    for (let i = 0; i < ds.length; i++) {
+      for (let j = i + 1; j < ds.length; j++) {
+        const diff = Math.abs(ds[i] - ds[j]);
+        if (diff > spread) spread = diff;
+      }
+    }
+    for (let i = 0; i < cells.length; i++) {
+      for (let j = i + 1; j < cells.length; j++) {
+        const d = manhattanDist(cells[i], cells[j]);
+        if (d < objMin) objMin = d;
+      }
+    }
+    return { spread: spread, worst: worst, sum: sum, objMin: objMin };
   }
-  return objs;
+
+  // 生成候选：三种采样（随机贪心 / 最远点 / 公平性引导）循环，优先用完整
+  // 最小距离约束；采样困难时逐步放宽（间距 ≥ 2 兜底）
+  const cands = [];
+  let minDist = OBJ_MIN_DIST;
+  for (let attempt = 0; cands.length < OBJ_CANDIDATES && attempt < 1200; attempt++) {
+    let cells = null;
+    if (attempt % 3 === 0) cells = sampleLayout(minDist);
+    else if (attempt % 3 === 1) cells = sampleLayoutFPS(minDist);
+    else cells = sampleLayoutFair(minDist);
+    if (cells) {
+      cands.push({ cells: cells, stats: layoutStats(cells) });
+    } else if (minDist > 2 && attempt > 0 && attempt % 120 === 0) {
+      minDist--;
+    }
+  }
+  // 兜底（几乎不可能触发）：任意不重叠随机格子
+  if (cands.length === 0) {
+    const cells = allowed.slice();
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+    }
+    const picked = cells.slice(0, count);
+    cands.push({ cells: picked, stats: layoutStats(picked) });
+  }
+
+  // 公平性排序：差距小 → 最远距离小 → Object 间距大 → 总距离小
+  cands.sort((a, b) => {
+    const A = a.stats, B = b.stats;
+    if (A.spread !== B.spread) return A.spread - B.spread;
+    if (A.worst !== B.worst) return A.worst - B.worst;
+    if (A.objMin !== B.objMin) return B.objMin - A.objMin;
+    return A.sum - B.sum;
+  });
+
+  // 在「最优差距 + 容差」内的候选中随机取一份（既公平，又保证每局不同）
+  const bestSpread = cands[0].stats.spread;
+  let bandEnd = 0;
+  for (let i = 0; i < cands.length; i++) {
+    if (cands[i].stats.spread <= bestSpread + OBJ_SPREAD_TOL) bandEnd = i;
+  }
+  const chosen = cands[Math.floor(rng() * (bandEnd + 1))].cells;
+
+  return chosen.map((c, i) => ({
+    id: 'o' + (i + 1),
+    emoji: OBJECT_EMOJIS[i % OBJECT_EMOJIS.length],
+    x: c.x,
+    y: c.y
+  }));
 }
 
 /* ============================================================
@@ -519,9 +757,7 @@ const sensors = {
   latest: null,            // 最近一次左右倾斜角度（°）
   neutral: null,           // 校准后的中立角度（°）
   calibrated: false,
-  pendingCalibrate: false, // 等第一条数据到达后自动校准
-  dir: 0,                  // 当前倾斜方向：-1 左 / 0 停 / 1 右
-  lastMoveAt: 0            // 上次倾斜移动的时间（millis）
+  pendingCalibrate: false  // 等第一条数据到达后自动校准
 };
 
 /* ============================================================
@@ -822,7 +1058,7 @@ function updateReadyFlow() {
         startAt: Date.now(),
         participants: ids,
         bases: bases,
-        objects: generateObjectLayout(round, ids.length)
+        objects: generateObjectLayout(round, bases, ids.length)   // 依据本局真实基地分布生成
       };
     }
     return;
@@ -1579,13 +1815,12 @@ function onDeviceOrientation(e) {
   sensors.latest = tilt * TILT_SIGN;
   sensors.available = true;
 
-  // 首次读数（或授权后等待数据）→ 以当前握持角度自动校准，且 dir 归零：
-  // 校准瞬间绝不会触发移动
+  // 首次读数（或授权后等待数据）→ 以当前握持角度自动校准：
+  // 校准瞬间绝不会触发移动（下一帧方向按新中立角重算，自动归零）
   if (first || sensors.pendingCalibrate) {
     sensors.pendingCalibrate = false;
     sensors.neutral = sensors.latest;
     sensors.calibrated = true;
-    sensors.dir = 0;
   }
 }
 
@@ -1594,7 +1829,6 @@ function autoCalibrate() {
   if (sensors.latest != null) {
     sensors.neutral = sensors.latest;
     sensors.calibrated = true;
-    sensors.dir = 0;
   } else {
     sensors.pendingCalibrate = true;   // 还没数据：等第一条读数到达再校准
   }
@@ -1637,27 +1871,94 @@ function ensureMotionPermission() {
   }
 }
 
-// 每帧调用：越过死区立即移动一格，之后按固定间隔连续移动；回到中立停止
-function updateTilt() {
-  if (isSpectator()) return;             // 观战者不能用倾斜移动
-  if (!sensors.calibrated || sensors.latest == null) return;
-  const d = sensors.latest - sensors.neutral;
-  const dir = d > TILT_DEADZONE ? 1 : d < -TILT_DEADZONE ? -1 : 0;
+/* ============================================================
+ * 移动协调器 —— 水平（倾斜）+ 纵向（按住滑动）双轴输入
+ * · 两个方向独立判定、独立冷却；当两轴同时激活时每轴间隔翻倍，
+ *   总步频与单轴完全一致 —— 斜向移动不会比直线移动快（无异常加速）；
+ * · 每帧至多执行一步移动：两轴同时到点时交替执行，杜绝同帧双动/跳格；
+ * · 方向从 0 → ±1（越过死区/滑动阈值）立即走一格，之后按间隔连续走，
+ *   回到中立立即停止；所有移动仍经 moveMe 逐格执行，
+ *   占地 / Object 拾取 / 交付 / 顶墙判定全部保留；
+ * · 携带 Object 时：每轴间隔改用 CARRY_TILT_INTERVAL（270ms），
+ *   且 moveMe 内部 250ms 全局闸门继续生效 —— 双轴同时输入也无法绕过减速。
+ * ============================================================ */
+const moveInput = {
+  hDir: 0,       // 当前水平方向：-1 左 / 0 停 / 1 右
+  vDir: 0,       // 当前纵向方向：-1 上 / 0 停 / 1 下
+  hLastAt: 0,    // 上次水平移动时刻（millis）
+  vLastAt: 0,    // 上次纵向移动时刻（millis）
+  lastAxis: 'v'  // 同帧双就绪时的交替顺序
+};
 
-  if (dir === 0) {
-    sensors.dir = 0;
-    return;
+/* 当前单轴移动间隔：双轴同时激活时翻倍（总步频不变，避免斜向加速）；
+ * 携带 Object 时使用 CARRY_TILT_INTERVAL 减速 */
+function moveInterval() {
+  const base = me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL;
+  return (moveInput.hDir !== 0 && moveInput.vDir !== 0) ? base * 2 : base;
+}
+
+/* 方向刚越过阈值时的「立即走一格」脉冲：按最大间隔（双轴模式的 2×base）
+ * 回拨冷却，保证无论单轴/双轴都立即就绪 */
+function pulseInterval() {
+  return (me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL) * 2;
+}
+
+/* 执行一步移动（记录时间，交给 moveMe 逐格执行），并把另一轴的
+ * 到点时间与本次移动对齐：若另一轴也激活且将在半个周期内到点，
+ * 顺延到本步后半个周期 —— 双轴均匀交替，节奏平滑、总步频不变、
+ * 不会出现两轴几乎同时走格造成的停顿-爆发节奏或异常加速 */
+function moveStep(axis, now) {
+  moveInput.lastAxis = axis;
+  if (axis === 'h') {
+    moveInput.hLastAt = now;
+    moveMe(moveInput.hDir, 0);
+  } else {
+    moveInput.vLastAt = now;
+    moveMe(0, moveInput.vDir);
+  }
+  const other = axis === 'h' ? 'v' : 'h';
+  const otherOn = other === 'h' ? moveInput.hDir !== 0 : moveInput.vDir !== 0;
+  if (!otherOn) return;
+  const half = Math.floor(moveInterval() / 2);          // 双轴模式间隔的一半（单轴 base 值）
+  const otherLast = other === 'h' ? moveInput.hLastAt : moveInput.vLastAt;
+  if (otherLast < now - half) {                          // 另一轴将在 now+half 之前到点 → 顺延
+    if (other === 'h') moveInput.hLastAt = now - half;
+    else moveInput.vLastAt = now - half;
+  }
+}
+
+// 每帧调用：解析双轴输入方向，协调频率后逐格移动
+function updateMovement() {
+  // ── 水平方向（倾斜传感器） ──
+  let hDir = 0;
+  if (!isSpectator() && sensors.calibrated && sensors.latest != null) {
+    const d = sensors.latest - sensors.neutral;
+    hDir = d > TILT_DEADZONE ? 1 : d < -TILT_DEADZONE ? -1 : 0;
+  }
+  if (hDir !== moveInput.hDir) {
+    moveInput.hDir = hDir;
+    if (hDir !== 0) moveInput.hLastAt = millis() - pulseInterval();   // 越过死区：立即走一格
   }
 
+  // ── 纵向方向（按住滑动：swipeHold 由 bindSwipe 维护） ──
+  const vDir = (!isSpectator() && swipeHold.active && swipeHold.committed) ? swipeHold.dir : 0;
+  if (vDir !== moveInput.vDir) {
+    moveInput.vDir = vDir;
+    if (vDir !== 0) moveInput.vLastAt = millis() - pulseInterval();   // 刚越过阈值：立即走一格
+  }
+
+  // ── 执行：每帧至多一步（两轴同时就绪 → 交替，另一轴顺延到下一帧） ──
+  if (moveInput.hDir === 0 && moveInput.vDir === 0) return;
   const now = millis();
-  const interval = me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL;   // 携带减速
-  if (dir !== sensors.dir) {
-    sensors.dir = dir;
-    sensors.lastMoveAt = now;
-    moveMe(dir, 0);                      // 刚越过阈值：立即走一格
-  } else if (now - sensors.lastMoveAt >= interval) {
-    sensors.lastMoveAt = now;
-    moveMe(dir, 0);                      // 保持倾斜：按固定间隔走格
+  const int = moveInterval();
+  const hReady = moveInput.hDir !== 0 && now - moveInput.hLastAt >= int;
+  const vReady = moveInput.vDir !== 0 && now - moveInput.vLastAt >= int;
+  if (hReady && vReady) {
+    moveStep(moveInput.lastAxis === 'h' ? 'v' : 'h', now);
+  } else if (hReady) {
+    moveStep('h', now);
+  } else if (vReady) {
+    moveStep('v', now);
   }
 }
 
@@ -2557,30 +2858,71 @@ function bindReady() {
  * 输入
  * ============================================================ */
 
-// Swipe：画面上滑/下滑，每次移动一格。
-// 第二根手指落下时整个滑动手势作废（双指点击交给抢夺逻辑，不产生移动）。
-function bindSwipe(canvasEl) {
-  let start = null;
+// Swipe & Hold：第一根手指按住后向上/向下滑动（超过 SWIPE_DIST 且纵向占优）
+// → 锁定方向并持续纵向移动；手指退回 SWIPE_IN_DIST 内 → 暂停（不产生反向抖动）；
+// 再越过另一侧阈值 → 反向继续。松开 → 立即停止，不产生多余移动。
+// 横向占优的滑动不触发纵向移动（横向交给倾斜）。
+// 第二根手指落下 → 整个手势作废（双指点击属于抢夺逻辑，不产生移动）。
+const swipeHold = {
+  active: false,      // 是否有一根手指正在驱动该手势
+  id: null,           // 手势的 pointerId
+  startX: 0,          // 起点（用于方向判定）
+  startY: 0,
+  dir: 0,             // 当前纵向方向：-1 上 / 0 暂停 / 1 下
+  committed: false    // 是否已锁定为纵向手势
+};
 
+function bindSwipe(canvasEl) {
   canvasEl.addEventListener('pointerdown', (e) => {
-    if (start === null) {
-      start = { id: e.pointerId, x: e.clientX, y: e.clientY };
-    } else {
-      start = null;   // 双指 → 取消滑动
+    if (swipeHold.active) {
+      // 第二根手指落下：滑动手势作废（交给双指点击抢夺逻辑）
+      swipeHold.active = false;
+      swipeHold.id = null;
+      swipeHold.dir = 0;
+      swipeHold.committed = false;
+      return;
     }
+    swipeHold.active = true;
+    swipeHold.id = e.pointerId;
+    swipeHold.startX = e.clientX;
+    swipeHold.startY = e.clientY;
+    swipeHold.dir = 0;
+    swipeHold.committed = false;
   });
 
-  const finish = (e) => {
-    if (!start || e.pointerId !== start.id) return;
-    const dx = e.clientX - start.x;
-    const dy = e.clientY - start.y;
-    start = null;
-    if (Math.abs(dy) < SWIPE_DIST) return;
-    if (Math.abs(dy) <= Math.abs(dx)) return;
-    moveMe(0, dy < 0 ? -1 : 1);
+  canvasEl.addEventListener('pointermove', (e) => {
+    if (!swipeHold.active || e.pointerId !== swipeHold.id) return;
+    const dx = e.clientX - swipeHold.startX;
+    const dy = e.clientY - swipeHold.startY;
+
+    // 首次方向判定：纵向占优 → 锁定纵向手势；横向占优 → 手势作废
+    if (!swipeHold.committed) {
+      if (Math.abs(dy) >= SWIPE_DIST && Math.abs(dy) > Math.abs(dx)) {
+        swipeHold.committed = true;
+      } else if (Math.abs(dx) >= SWIPE_DIST && Math.abs(dx) > Math.abs(dy)) {
+        swipeHold.active = false;
+        swipeHold.id = null;
+        swipeHold.dir = 0;
+        return;
+      } else {
+        return;   // 尚未达到判定距离：继续等待
+      }
+    }
+
+    // 已锁定纵向手势：按起点偏移持续给出方向（带迟滞，避免阈值附近抖动反复触发）
+    const threshold = swipeHold.dir !== 0 ? SWIPE_IN_DIST : SWIPE_DIST;
+    swipeHold.dir = Math.abs(dy) >= threshold ? (dy < 0 ? -1 : 1) : 0;
+  });
+
+  const release = (e) => {
+    if (!swipeHold.active || e.pointerId !== swipeHold.id) return;
+    swipeHold.active = false;
+    swipeHold.id = null;
+    swipeHold.dir = 0;         // 松开立即停止，不产生多余移动
+    swipeHold.committed = false;
   };
-  canvasEl.addEventListener('pointerup', finish);
-  canvasEl.addEventListener('pointercancel', () => { start = null; });
+  canvasEl.addEventListener('pointerup', release);
+  canvasEl.addEventListener('pointercancel', release);
 }
 
 // 桌面调试：方向键 / WASD（手机端没有方向按钮，用滑动 / 倾斜）
@@ -2891,7 +3233,7 @@ function draw() {
 
   const dt = frameDelta(); // 帧间隔（秒），平滑动画基于 deltaTime
   updateRender(dt);        // 本机角色 + guests 的视觉坐标平滑追赶
-  updateTilt();
+  updateMovement();        // 倾斜（横）+ 按住滑动（纵）双轴协调移动
   healObjects();            // 按本局布局补齐/清理 Object 条目
   updateGameFlow();         // 局号推进 / 倒计时锁定 / 结束 / 计分
   updateReadyFlow();        // READY 仲裁：全员就绪 → countdown → running
