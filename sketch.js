@@ -84,10 +84,10 @@
  *   双指同时点击画布（<350ms）→ trySteal()：必须空手、目标携带者
  *   曼哈顿距离 ≤ 1、目标 Object 仍为 carried，才写所有权转移；
  *   1.5s 冷却；成功/失败/距离/冷却都有屏幕反馈。
- *   · 携带者移动减速：单一全局移动节奏 —— 空手 180ms/格、携带 250ms/格
- *     （约 1.4 倍慢，保证空手追抢者追得上）；携带只降低总步频，不单独
- *     惩罚任何轴；双轴输入 = 单一节奏 + 公平交替（撞墙自动换轴），
- *     携带时斜向移动与空手同样顺滑；
+ *   · 携带者移动减速：最小移动间隔 250ms 统一闸门 + 倾斜轴 270ms 间隔
+ *     （空手 180ms/格）；纵向滑动轴不额外减速；双轴输入与空手同一套
+ *     「每轴独立计时 + 到点交替」机制，携带时斜向移动依旧顺滑；
+ *     整体空手追抢者约快 1.4 倍，保证追得上；
  *   · 携带者视觉标识（全体玩家可见）：金色高亮脉冲光环 + 头顶
  *     “CARRYING 📺” 标签，明确标示该玩家处于可以被 Steal 的状态。
  *   并发（不冒充原子性）：各设备按 (ts, id) 统一裁决出唯一 by，输家自动放下；
@@ -263,6 +263,7 @@ const SPAWN_DEFAULT_Y = gridCenter();
 const SWIPE_DIST   = 30;    // 滑动判定距离（px）
 const SWIPE_IN_DIST = 18;   // 滑动返回阈值（px，迟滞）：按住时手指退回该距离内 → 纵向暂停
 const TILT_DEADZONE = 5;    // 倾斜死区（°），防止手抖误触发
+const TILT_INTERVAL = 180;  // 单轴连续移动的固定间隔（ms）：倾斜越过死区 / 按住滑动越过阈值后
 const TILT_SIGN = 1;        // 个别设备若左右方向颠倒，改成 -1
 
 /* ---------------- 赛制配置 ---------------- */
@@ -1052,10 +1053,7 @@ function resetMyPlayer() {
   game.localStartAt = 0;
   game.lastAllReady = null;
   game.goFlashUntil = 0;
-  moveInput.lastMoveAt = 0;      // 重置全局移动节奏（新一局 / 重生后立即可以移动）
-  moveInput.lastAxis = 'v';      // 双轴交替状态复位
-  moveInput.hPulse = false;      // 清掉残留的“方向刚变化”插队标记
-  moveInput.vPulse = false;
+  lastCarryMoveAt = 0;          // 重置携带移动减速计时
   lastObjStates = null;         // 重置交付特效检测
   fx.rings.length = 0;          // 清掉上一局的视觉特效
   fx.bursts.length = 0;
@@ -1273,16 +1271,14 @@ function gameStatusText() {
  * 移动逻辑 —— 唯一入口，与输入方式无关
  * 只写自己的 me；边界检查在这里做（0 ~ GRID-1）。
  * 每次移动只处理“实际进入”的格子：顶墙没动时不触发占地/拾取。
- * 单一全局移动节奏（全项目唯一的移动闸门，就在 moveMe 里）：
- *   · 空手 MOVE_INTERVAL_EMPTY = 180ms/格；携带 Object 整体
- *     MOVE_INTERVAL_CARRY = 250ms/格 —— 携带只降低总步频
- *     （约 1.4 倍，保证空手追抢者追得上），不单独惩罚任何轴；
- *   · 只有真正走出一步才推进节奏计时；冷却中 / 顶墙走不动的请求
- *     直接丢弃且不改任何状态（撞墙不消耗节奏窗口）；
- *   · 双轴同时输入时的公平交替由 updateMovement 负责，这里只把关节奏。
+ * 携带 Object 的玩家移动减速：倾斜间隔 270ms（空手 180ms/格）+
+ * 两次移动最小间隔 250ms（覆盖滑动/键盘）——空手追抢者约比携带者
+ * 快 1.4 倍，保证追得上。双轴输入仍走同一套交替协调（见
+ * updateMovement），携带时左右 + 上下可同时工作、斜向移动顺滑。
  * ============================================================ */
-const MOVE_INTERVAL_EMPTY = 180;   // 空手：全局移动间隔（ms）
-const MOVE_INTERVAL_CARRY = 250;   // 携带 Object：全局移动间隔（ms，整体减速）
+const CARRY_MOVE_INTERVAL = 250;   // 携带 Object 时两次移动的最小间隔（ms，覆盖滑动/键盘）
+const CARRY_TILT_INTERVAL = 270;   // 携带 Object 时倾斜移动间隔（空手 180ms → 约 1.5 倍慢）
+let lastCarryMoveAt = 0;
 
 /* ============================================================
  * 运动轨迹记录（Movement Traces）—— 数据层
@@ -1333,24 +1329,21 @@ function traceClearStore() {
 function moveMe(dx, dy) {
   if (!gameIsRunning()) return false;   // 比赛未开始 / 已结束：冻结，不能移动
   if (isSpectator()) return false;      // 中途加入的观战者不能移动/占地/拾取
-
-  // 全局节奏闸门（空手 180ms / 携带 250ms）：冷却中直接丢弃本次请求，
-  // 不触碰任何计时 / 交替状态 —— 下一帧重试时若到点即可立即走。
-  const now = millis();
-  const interval = me.carryingObject ? MOVE_INTERVAL_CARRY : MOVE_INTERVAL_EMPTY;
-  if (now - moveInput.lastMoveAt < interval) return false;
-
+  if (me.carryingObject) {              // 携带减速：未到间隔的移动请求直接丢弃
+    const now = millis();
+    if (now - lastCarryMoveAt < CARRY_MOVE_INTERVAL) return false;
+    lastCarryMoveAt = now;
+  }
   const nx = constrain(me.x + dx, 0, GRID - 1);
   const ny = constrain(me.y + dy, 0, GRID - 1);
-  if (nx === me.x && ny === me.y) return false;   // 没动（顶墙）：不占地、不拾取、不消耗节奏窗口
+  if (nx === me.x && ny === me.y) return false;   // 没动（顶墙）：不占地、不拾取
   me.x = nx;   // 已连接：自动同步；未连接：本地保存，连接时随 hello 补发
   me.y = ny;
-  moveInput.lastMoveAt = now;   // 只有真正走出一步才推进全局节奏
   captureCell(nx, ny);   // 空手时占领（携带 Object 时内部跳过）
   tryPickup(nx, ny);     // 空手进入 Object 格 → 自动尝试拾取
   tryDeliver(nx, ny);    // 携带回到自己基地 → 自动交付
   tracePush(nx, ny, traceTimestamp());   // 运动轨迹：只记录实际进入的新格子
-  return true;           // 确实走出了一步（调度器据此更新交替状态）
+  return true;           // 确实走出了一步（移动协调器据此回拨该轴计时）
 }
 
 /* ============================================================
@@ -1573,41 +1566,23 @@ const FEEDBACK_FAIL = [255, 112, 102];   // 红色：失败
 const FEEDBACK_COOL = [185, 195, 215];   // 灰蓝：冷却
 
 /* ============================================================
- * 震动反馈（Haptic）—— 短暂设备震动提示，纯本地、绝不进同步状态
- *
- * 触发点（每个事件只在它真正发生的那一步调用一次，见各调用处）：
- *   · 拾取成功（tryPickup 里 claimObject 之后）；
- *   · 抢夺成功（trySteal 里 claimObject 之后；失败/冷却/距离不够不触发）；
- *   · 被抢夺（resolveObjectConflicts 检测到所有权裁决归了别人时）；
- *   · 成功交付（tryDeliver 里状态写成 delivered 并 +1 之后）。
- *
- * 平台事实（2026 年，如实说明）：
- *   · Android Chrome / Chromium / Firefox：navigator.vibrate 为正式
- *     W3C Vibration API，可用且无需权限；唯一限制是「sticky user
- *     activation」——页面必须至少有过一次点击/触摸（本游戏点 JOIN /
- *     READY / 滑动即满足）。调用返回 true=已排队，false=被策略拦截；
- *     本游戏只在用户持续操作的场景触发，正常都会成功。
- *   · iPhone / iPad（iOS Safari 及一切 WebKit 浏览器）：Vibration API
- *     未实现，WebKit 官方立场是拒绝该 API（standards-positions #267），
- *     iOS 网页不存在任何正式 API 可以驱动真实硬件震动。网上流传的
- *     “iOS web 震动”方案是在网页里注入隐藏控件/模拟点击的非官方
- *     hack（Apple 已在 iOS 26.5 封堵），按项目约束明确不使用、不伪装。
- *     iPhone 上本函数安全地静默跳过，游戏与屏幕文字反馈完全不受影响。
- *   · 桌面浏览器：无震动硬件或 API 返回 false，同样静默。
+ * 震动反馈（Haptic）—— 短暂设备震动提示，纯本地、不进同步状态
+ * · 拾取 / 抢夺成功、被抢夺、成功交付 Object 时调用；
+ * · 实现 = navigator.vibrate（Android Chrome 等支持，无需权限；
+ *   iOS Safari 不支持 → 静默忽略，游戏照常运行）；
  * · pattern 为震动模式数组（on/off 毫秒交替）或单个时长（毫秒）。
  * ============================================================ */
-const HAPTIC_PICKUP    = 25;                    // 捡到 Object：一次短震
-const HAPTIC_STEAL     = [20, 40, 20];          // 抢到 Object：两次短震
-const HAPTIC_LOST      = [70, 50, 70];          // 被抢走：两次明显震动
-const HAPTIC_DELIVERED = [30, 45, 30, 45, 30];  // 交付成功：三次短震
+const HAPTIC_PICKUP    = 25;                    // 捡到 Object：短促一下
+const HAPTIC_STEAL     = [20, 40, 20];          // 抢到 Object：两连短震
+const HAPTIC_LOST      = [70, 50, 70];          // 被抢走：双长震
+const HAPTIC_DELIVERED = [30, 45, 30, 45, 30];  // 交付成功：三连短震
 
 function hapticBuzz(pattern) {
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      return navigator.vibrate(pattern);   // true=已排队；false=拦截（无手势/策略）→ 照常继续
+      navigator.vibrate(pattern);
     }
-  } catch (e) { /* 异常 / 不支持：静默忽略，绝不影响游戏流程 */ }
-  return false;
+  } catch (e) { /* 不支持 / 被策略拦截：静默忽略，不影响游戏 */ }
 }
 
 const steal = {
@@ -2127,40 +2102,68 @@ function ensureMotionPermission() {
 
 /* ============================================================
  * 移动协调器 —— 水平（倾斜）+ 纵向（按住滑动）双轴输入
- * 单一全局移动节奏 + 双轴公平调度（全项目只有一套冷却，无互相干扰）：
- *   · 节奏：moveMe 内部的全局闸门（空手 180ms / 携带 250ms），
- *     只有真正走出一步才推进，冷却中 / 顶墙的请求不改任何状态；
- *   · 调度：每帧至多一步。全局闸门打开时按「公平交替」选轴：
- *       1) 只有一轴激活 → 走该轴；
- *       2) 双轴都激活 → 默认与上次成功轴交替（H→V→H→V…，均匀）；
- *          若某轴方向刚变化（0→±1 或反向）且它不是上次成功轴，
- *          允许它插队一次 —— 换向响应及时；插队成功后它成为
- *          “上次成功轴”，下一格回到交替，任何轴都不会被长期饿死；
- *       3) 选中轴撞墙 → 同一帧立即改走另一轴（撞墙不阻塞另一轴）；
- *       4) 两轴都走不动 → 什么都不更新，下一帧重试；
- *   · 步频：单轴 = 全局节奏；双轴总步频与单轴完全一致（交替走格，
- *     斜向输入不会加速、不会跳格；空手 5.5 步/秒、携带 4 步/秒）；
- *   · 拾取 / 交付 / 被抢后携带状态切换：闸门按“下一次移动请求时的
- *     携带状态”取值，节奏只会从 180↔250 无缝切换，无停顿、无突发；
- *   · 占地 / Object 拾取 / 交付 / 顶墙判定全部保留（经 moveMe 逐格执行）。
+ * · 两个方向独立判定、独立冷却；当两轴同时激活时每轴间隔翻倍，
+ *   总步频与单轴完全一致 —— 斜向移动不会比直线移动快（无异常加速）；
+ * · 每帧至多执行一步移动：两轴同时到点时交替执行，杜绝同帧双动/跳格；
+ * · 方向从 0 → ±1（越过死区/滑动阈值）立即走一格，之后按间隔连续走，
+ *   回到中立立即停止；所有移动仍经 moveMe 逐格执行，
+ *   占地 / Object 拾取 / 交付 / 顶墙判定全部保留；
+ * · 携带 Object 时：水平（倾斜）轴间隔改用 CARRY_TILT_INTERVAL（270ms），
+ *   纵向（滑动/键盘）轴保持 180ms 基准；全局减速由 moveMe 内部 250ms
+ *   最小间隔闸门统一控制。双轴同时激活时与空手完全同一套「每轴独立
+ *   计时 + 到点交替」机制（被闸门拦下的请求下一帧立即重试），斜向
+ *   移动连续顺滑、两轴手感一致 —— 总步频 4 步/秒仍比空手（5.5 步/秒）
+ *   慢约 1.4 倍，追抢平衡不变。
  * ============================================================ */
 const moveInput = {
-  hDir: 0,          // 当前水平方向：-1 左 / 0 停 / 1 右
-  vDir: 0,          // 当前纵向方向：-1 上 / 0 停 / 1 下
-  lastAxis: 'v',    // 上次成功走格的轴（双轴公平交替的依据；失败绝不更新）
-  lastMoveAt: 0,    // 上次成功走格的时刻（全局节奏闸门；失败绝不更新）
-  hPulse: false,    // 水平方向刚变化（0→±1 或反向）：可插队一次
-  vPulse: false     // 纵向方向刚变化：可插队一次
+  hDir: 0,       // 当前水平方向：-1 左 / 0 停 / 1 右
+  vDir: 0,       // 当前纵向方向：-1 上 / 0 停 / 1 下
+  hLastAt: 0,    // 上次水平移动时刻（millis）
+  vLastAt: 0,    // 上次纵向移动时刻（millis）
+  lastAxis: 'v'  // 同帧双就绪时的交替顺序
 };
 
-/* 尝试沿某轴走一格（经 moveMe 的全局闸门；只有成功才更新交替状态） */
-function tryMoveAxis(axis) {
+/* 单轴移动间隔：双轴同时激活时翻倍（总步频不变，避免斜向加速）。
+ * 携带 Object 的减速只作用于水平（倾斜）轴；纵向轴保持 TILT_INTERVAL
+ * 基准 —— 携带减速由 moveMe 的 250ms 闸门统一约束，纵向手感不迟钝。 */
+function moveInterval(axis) {
+  const base = (axis === 'h' && me.carryingObject) ? CARRY_TILT_INTERVAL : TILT_INTERVAL;
+  return (moveInput.hDir !== 0 && moveInput.vDir !== 0) ? base * 2 : base;
+}
+
+/* 方向刚越过阈值时的「立即走一格」脉冲：按该轴双轴模式的最大间隔
+ * 回拨冷却，保证无论单轴/双轴都立即就绪 */
+function pulseInterval(axis) {
+  return moveInterval(axis) * 2;
+}
+
+/* 执行一步移动（交给 moveMe 逐格执行，成功才回拨该轴计时），并把另一轴
+ * 的到点时间与本次移动对齐：若另一轴也激活且将在半个周期内到点，
+ * 顺延到本步后半个周期 —— 双轴均匀交替，节奏平滑、总步频不变、
+ * 不会出现两轴几乎同时走格造成的停顿-爆发节奏或异常加速。
+ * 被携带闸门/顶墙拦下的请求不回拨计时 → 下一帧立即重试，
+ * 实际步频紧贴 250ms 闸门而不是空等一个整周期。
+ * 返回是否真正走出了这一步。 */
+function moveStep(axis, now) {
+  moveInput.lastAxis = axis;
   const moved = axis === 'h' ? moveMe(moveInput.hDir, 0) : moveMe(0, moveInput.vDir);
-  if (moved) moveInput.lastAxis = axis;   // 失败（冷却 / 顶墙）绝不更新交替状态
+  if (moved) {
+    if (axis === 'h') moveInput.hLastAt = now;
+    else moveInput.vLastAt = now;
+  }
+  const other = axis === 'h' ? 'v' : 'h';
+  const otherOn = other === 'h' ? moveInput.hDir !== 0 : moveInput.vDir !== 0;
+  if (!moved || !otherOn) return moved;
+  const half = Math.floor(moveInterval(other) / 2);   // 另一轴双轴间隔的一半
+  const otherLast = other === 'h' ? moveInput.hLastAt : moveInput.vLastAt;
+  if (otherLast < now - half) {                       // 另一轴将在 now+half 之前到点 → 顺延
+    if (other === 'h') moveInput.hLastAt = now - half;
+    else moveInput.vLastAt = now - half;
+  }
   return moved;
 }
 
-// 每帧调用：解析双轴输入方向，按全局节奏公平调度，逐格移动
+// 每帧调用：解析双轴输入方向，协调频率后逐格移动
 function updateMovement() {
   // ── 水平方向（倾斜传感器） ──
   let hDir = 0;
@@ -2170,48 +2173,34 @@ function updateMovement() {
   }
   if (hDir !== moveInput.hDir) {
     moveInput.hDir = hDir;
-    if (hDir !== 0) moveInput.hPulse = true;   // 方向刚变化：标记可插队一次
+    if (hDir !== 0) moveInput.hLastAt = millis() - pulseInterval('h');   // 越过死区：立即走一格
   }
 
   // ── 纵向方向（按住滑动：swipeHold 由 bindSwipe 维护） ──
   const vDir = (!isSpectator() && swipeHold.active && swipeHold.committed) ? swipeHold.dir : 0;
   if (vDir !== moveInput.vDir) {
     moveInput.vDir = vDir;
-    if (vDir !== 0) moveInput.vPulse = true;
+    if (vDir !== 0) moveInput.vLastAt = millis() - pulseInterval('v');   // 刚越过阈值：立即走一格
   }
 
+  // ── 执行：每帧至多一步（两轴同时就绪 → 交替，另一轴顺延到下一帧） ──
+  // 空手与携带完全同一套逻辑：携带时总步频由 moveMe 内部的 250ms 闸门
+  // 封顶（4 步/秒 < 空手 5.5 步/秒），水平轴间隔在 moveInterval 里按
+  // CARRY_TILT_INTERVAL 额外放慢 —— 两轴独立计时、到点交替走格，
+  // 携带时左右 + 上下同样可以同时工作（斜向移动顺滑，无异常加速）。
   if (moveInput.hDir === 0 && moveInput.vDir === 0) return;
-
-  // ── 全局节奏闸门（与 moveMe 同一条规则）：未到点不调度、不改任何状态 ──
   const now = millis();
-  const interval = me.carryingObject ? MOVE_INTERVAL_CARRY : MOVE_INTERVAL_EMPTY;
-  if (now - moveInput.lastMoveAt < interval) return;
 
-  // ── 选轴：单轴直接走；双轴公平交替 + 方向刚变化的轴可插队一次 ──
-  const hOn = moveInput.hDir !== 0;
-  const vOn = moveInput.vDir !== 0;
-  let pick;
-  if (hOn && !vOn) {
-    pick = 'h';
-  } else if (!hOn && vOn) {
-    pick = 'v';
-  } else if (moveInput.hPulse && moveInput.lastAxis !== 'h') {
-    pick = 'h';   // H 刚换向且不是上次成功轴 → 插队（换向响应及时）
-  } else if (moveInput.vPulse && moveInput.lastAxis !== 'v') {
-    pick = 'v';   // V 刚换向且不是上次成功轴 → 插队
-  } else {
-    pick = moveInput.lastAxis === 'h' ? 'v' : 'h';   // 均匀交替
-  }
-
-  // ── 执行：选中轴走不动（顶墙）→ 同一帧改走另一轴；成功才清插队标记 ──
-  let moved = tryMoveAxis(pick);
-  if (!moved) {
-    const other = pick === 'h' ? 'v' : 'h';
-    if (other === 'h' ? hOn : vOn) moved = tryMoveAxis(other);
-  }
-  if (moved) {
-    moveInput.hPulse = false;
-    moveInput.vPulse = false;
+  const hInt = moveInterval('h');
+  const vInt = moveInterval('v');
+  const hReady = moveInput.hDir !== 0 && now - moveInput.hLastAt >= hInt;
+  const vReady = moveInput.vDir !== 0 && now - moveInput.vLastAt >= vInt;
+  if (hReady && vReady) {
+    moveStep(moveInput.lastAxis === 'h' ? 'v' : 'h', now);
+  } else if (hReady) {
+    moveStep('h', now);
+  } else if (vReady) {
+    moveStep('v', now);
   }
 }
 
