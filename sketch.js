@@ -85,8 +85,9 @@
  *   曼哈顿距离 ≤ 1、目标 Object 仍为 carried，才写所有权转移；
  *   1.5s 冷却；成功/失败/距离/冷却都有屏幕反馈。
  *   · 携带者移动减速：最小移动间隔 250ms 统一闸门 + 倾斜轴 270ms 间隔
- *     （空手 180ms/格）；纵向滑动轴不额外减速、双轴时按「纵纵横」份额
- *     轮转，携带时上下移动依旧灵敏；整体空手追抢者约快 1.4 倍，保证追得上；
+ *     （空手 180ms/格）；纵向滑动轴不额外减速；双轴输入与空手同一套
+ *     「每轴独立计时 + 到点交替」机制，携带时斜向移动依旧顺滑；
+ *     整体空手追抢者约快 1.4 倍，保证追得上；
  *   · 携带者视觉标识（全体玩家可见）：金色高亮脉冲光环 + 头顶
  *     “CARRYING 📺” 标签，明确标示该玩家处于可以被 Steal 的状态。
  *   并发（不冒充原子性）：各设备按 (ts, id) 统一裁决出唯一 by，输家自动放下；
@@ -1272,7 +1273,8 @@ function gameStatusText() {
  * 每次移动只处理“实际进入”的格子：顶墙没动时不触发占地/拾取。
  * 携带 Object 的玩家移动减速：倾斜间隔 270ms（空手 180ms/格）+
  * 两次移动最小间隔 250ms（覆盖滑动/键盘）——空手追抢者约比携带者
- * 快 1.5 倍，保证追得上。
+ * 快 1.4 倍，保证追得上。双轴输入仍走同一套交替协调（见
+ * updateMovement），携带时左右 + 上下可同时工作、斜向移动顺滑。
  * ============================================================ */
 const CARRY_MOVE_INTERVAL = 250;   // 携带 Object 时两次移动的最小间隔（ms，覆盖滑动/键盘）
 const CARRY_TILT_INTERVAL = 270;   // 携带 Object 时倾斜移动间隔（空手 180ms → 约 1.5 倍慢）
@@ -1484,6 +1486,7 @@ function tryPickup(x, y) {
   const st = window.shared.objects && window.shared.objects[obj.id];
   if (!st || st.state !== 'ground') return;   // 已被人拿走 / 已交付
   claimObject(obj.id);
+  hapticBuzz(HAPTIC_PICKUP);   // 拾取成功：短暂震动
   setStealFeedback('Object Collected · ' + objectEmoji(obj.id) + ' ' + obj.id, FEEDBACK_OK);
 }
 
@@ -1520,6 +1523,7 @@ function tryDeliver(x, y) {
   window.shared.objects[objId] = { state: 'delivered', by: myOwnerId() };
   me.carryingObject = null;                     // 清空 → 恢复占地能力
   me.delivered = (typeof me.delivered === 'number' ? me.delivered : 0) + 1;
+  hapticBuzz(HAPTIC_DELIVERED);                 // 交付成功：三连短震
   steal.deliveredByMe.add(objId);               // 守护：防止被迟到的抢夺宣告复活
   setStealFeedback('Object Delivered! +30', FEEDBACK_OK);
 }
@@ -1537,6 +1541,7 @@ function resolveObjectConflicts() {
   if (st.state === 'carried' && st.by !== myOwnerId()) {
     const lost = me.carryingObject;
     me.carryingObject = null;   // 被抢 / 抢拾输了 → 放下，恢复占地能力
+    hapticBuzz(HAPTIC_LOST);    // 被抢夺：双长震提示
     setStealFeedback('Lost ' + lost + '!', FEEDBACK_FAIL);
   }
 }
@@ -1559,6 +1564,26 @@ const STEAL_COOLDOWN = 1500;   // 抢夺冷却（ms）
 const FEEDBACK_OK   = [255, 209, 102];   // 金色：成功
 const FEEDBACK_FAIL = [255, 112, 102];   // 红色：失败
 const FEEDBACK_COOL = [185, 195, 215];   // 灰蓝：冷却
+
+/* ============================================================
+ * 震动反馈（Haptic）—— 短暂设备震动提示，纯本地、不进同步状态
+ * · 拾取 / 抢夺成功、被抢夺、成功交付 Object 时调用；
+ * · 实现 = navigator.vibrate（Android Chrome 等支持，无需权限；
+ *   iOS Safari 不支持 → 静默忽略，游戏照常运行）；
+ * · pattern 为震动模式数组（on/off 毫秒交替）或单个时长（毫秒）。
+ * ============================================================ */
+const HAPTIC_PICKUP    = 25;                    // 捡到 Object：短促一下
+const HAPTIC_STEAL     = [20, 40, 20];          // 抢到 Object：两连短震
+const HAPTIC_LOST      = [70, 50, 70];          // 被抢走：双长震
+const HAPTIC_DELIVERED = [30, 45, 30, 45, 30];  // 交付成功：三连短震
+
+function hapticBuzz(pattern) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch (e) { /* 不支持 / 被策略拦截：静默忽略，不影响游戏 */ }
+}
 
 const steal = {
   cooldownUntil: 0,
@@ -1626,6 +1651,7 @@ function trySteal() {
     return;
   }
   claimObject(objId);   // 所有权转移：原携带者会自动放下
+  hapticBuzz(HAPTIC_STEAL);   // 抢夺成功：两连短震
   setStealFeedback('Object Stolen · ' + objectEmoji(objId) + ' ' + objId + '!', FEEDBACK_OK);
 }
 
@@ -2084,9 +2110,10 @@ function ensureMotionPermission() {
  *   占地 / Object 拾取 / 交付 / 顶墙判定全部保留；
  * · 携带 Object 时：水平（倾斜）轴间隔改用 CARRY_TILT_INTERVAL（270ms），
  *   纵向（滑动/键盘）轴保持 180ms 基准；全局减速由 moveMe 内部 250ms
- *   最小间隔闸门统一控制；双轴同时激活时按「纵纵横」份额轮转
- *   （纵向 ≈375ms/步）——携带时上下移动保持灵敏，总步频 4 步/秒
- *   仍比空手（5.5 步/秒）慢约 1.4 倍，追抢平衡不变。
+ *   最小间隔闸门统一控制。双轴同时激活时与空手完全同一套「每轴独立
+ *   计时 + 到点交替」机制（被闸门拦下的请求下一帧立即重试），斜向
+ *   移动连续顺滑、两轴手感一致 —— 总步频 4 步/秒仍比空手（5.5 步/秒）
+ *   慢约 1.4 倍，追抢平衡不变。
  * ============================================================ */
 const moveInput = {
   hDir: 0,       // 当前水平方向：-1 左 / 0 停 / 1 右
@@ -2109,10 +2136,6 @@ function moveInterval(axis) {
 function pulseInterval(axis) {
   return moveInterval(axis) * 2;
 }
-
-/* 携带 + 双轴激活时的步频份额轮转计数器：每 3 份里纵向拿 2 份
- * （纵纵横），保证携带时上下移动保持灵敏（见 updateMovement） */
-let carryShareSeq = 0;
 
 /* 执行一步移动（交给 moveMe 逐格执行，成功才回拨该轴计时），并把另一轴
  * 的到点时间与本次移动对齐：若另一轴也激活且将在半个周期内到点，
@@ -2161,23 +2184,12 @@ function updateMovement() {
   }
 
   // ── 执行：每帧至多一步（两轴同时就绪 → 交替，另一轴顺延到下一帧） ──
+  // 空手与携带完全同一套逻辑：携带时总步频由 moveMe 内部的 250ms 闸门
+  // 封顶（4 步/秒 < 空手 5.5 步/秒），水平轴间隔在 moveInterval 里按
+  // CARRY_TILT_INTERVAL 额外放慢 —— 两轴独立计时、到点交替走格，
+  // 携带时左右 + 上下同样可以同时工作（斜向移动顺滑，无异常加速）。
   if (moveInput.hDir === 0 && moveInput.vDir === 0) return;
   const now = millis();
-
-  // 携带 + 双轴同时激活：总步频由 moveMe 的 250ms 闸门封顶；按「纵纵横」
-  // 份额轮转分配步频（纵向 ≈375ms/步、横向 ≈750ms/步）——携带时上下移动
-  // 保持灵敏（接近空手双轴 367ms 的手感），斜向总步频 4 步/秒与单轴携带
-  // 一致（无异常加速）。被选轴顶墙走不动时立即试另一轴，份额只随成功推进。
-  if (me.carryingObject && moveInput.hDir !== 0 && moveInput.vDir !== 0) {
-    const pickV = (carryShareSeq % 3) < 2;
-    const ok1 = moveStep(pickV ? 'v' : 'h', now);
-    if (!ok1) {
-      const ok2 = moveStep(pickV ? 'h' : 'v', now);
-      if (!ok2) return;   // 两轴都被闸门/顶墙拦下：份额不动，下一帧重试
-    }
-    carryShareSeq = (carryShareSeq + 1) % 3;
-    return;
-  }
 
   const hInt = moveInterval('h');
   const vInt = moveInterval('v');
