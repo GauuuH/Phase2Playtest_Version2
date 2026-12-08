@@ -84,8 +84,9 @@
  *   双指同时点击画布（<350ms）→ trySteal()：必须空手、目标携带者
  *   曼哈顿距离 ≤ 1、目标 Object 仍为 carried，才写所有权转移；
  *   1.5s 冷却；成功/失败/距离/冷却都有屏幕反馈。
- *   · 携带者移动减速：携带时倾斜间隔 270ms + 最小移动间隔 250ms
- *     （空手倾斜移动 180ms/格），空手追抢者约快 1.5 倍，保证追得上；
+ *   · 携带者移动减速：最小移动间隔 250ms 统一闸门 + 倾斜轴 270ms 间隔
+ *     （空手 180ms/格）；纵向滑动轴不额外减速、双轴时按「纵纵横」份额
+ *     轮转，携带时上下移动依旧灵敏；整体空手追抢者约快 1.4 倍，保证追得上；
  *   · 携带者视觉标识（全体玩家可见）：金色高亮脉冲光环 + 头顶
  *     “CARRYING 📺” 标签，明确标示该玩家处于可以被 Steal 的状态。
  *   并发（不冒充原子性）：各设备按 (ts, id) 统一裁决出唯一 by，输家自动放下；
@@ -1324,22 +1325,23 @@ function traceClearStore() {
 }
 
 function moveMe(dx, dy) {
-  if (!gameIsRunning()) return;   // 比赛未开始 / 已结束：冻结，不能移动
-  if (isSpectator()) return;      // 中途加入的观战者不能移动/占地/拾取
-  if (me.carryingObject) {        // 携带减速：未到间隔的移动请求直接丢弃
+  if (!gameIsRunning()) return false;   // 比赛未开始 / 已结束：冻结，不能移动
+  if (isSpectator()) return false;      // 中途加入的观战者不能移动/占地/拾取
+  if (me.carryingObject) {              // 携带减速：未到间隔的移动请求直接丢弃
     const now = millis();
-    if (now - lastCarryMoveAt < CARRY_MOVE_INTERVAL) return;
+    if (now - lastCarryMoveAt < CARRY_MOVE_INTERVAL) return false;
     lastCarryMoveAt = now;
   }
   const nx = constrain(me.x + dx, 0, GRID - 1);
   const ny = constrain(me.y + dy, 0, GRID - 1);
-  if (nx === me.x && ny === me.y) return;   // 没动（顶墙）：不占地、不拾取
+  if (nx === me.x && ny === me.y) return false;   // 没动（顶墙）：不占地、不拾取
   me.x = nx;   // 已连接：自动同步；未连接：本地保存，连接时随 hello 补发
   me.y = ny;
   captureCell(nx, ny);   // 空手时占领（携带 Object 时内部跳过）
   tryPickup(nx, ny);     // 空手进入 Object 格 → 自动尝试拾取
   tryDeliver(nx, ny);    // 携带回到自己基地 → 自动交付
   tracePush(nx, ny, traceTimestamp());   // 运动轨迹：只记录实际进入的新格子
+  return true;           // 确实走出了一步（移动协调器据此回拨该轴计时）
 }
 
 /* ============================================================
@@ -1434,6 +1436,35 @@ function healObjects() {
   // 清理不在本局布局里的陈旧条目（只做本地清理，不广播）
   for (const k of Object.keys(window.shared.objects)) {
     if (!ids.has(k)) delete window.shared.objects[k];
+  }
+}
+
+/* 联机轨迹补全：其他玩家的 cell 写入是 qos 0 单发，公共 broker 偶发丢包
+ * 会让他们的着色轨迹出现间断。pstate 每步都携带最新坐标（且有心跳兜底），
+ * 因此当某位客机玩家从 (lastX,lastY) 走到相邻格 (x,y) 而该格没有占领
+ * 记录时，用该玩家的颜色补写 —— 其他人路过格子连续染色，不再间断；
+ * 只补「当前未被占领」的格子（若他人已后写入则以 LWW 现值为准），
+ * 跳过携带者与基地 6 格，与 captureCell 规则完全一致。 */
+function healGuestTrails() {
+  if (!gameIsRunning()) return;
+  const gs = window.guests || [];
+  for (const g of gs) {
+    if (typeof g.lastX !== 'number') {
+      g.lastX = g.x;
+      g.lastY = g.y;
+      continue;
+    }
+    const d = Math.abs(g.x - g.lastX) + Math.abs(g.y - g.lastY);
+    if (d === 1 && !g.carryingObject &&
+        typeof g.color === 'number' && g.color >= 0) {
+      const key = g.x + ',' + g.y;
+      const cur = window.shared.cells ? window.shared.cells[key] : null;
+      if (!cur && !baseOwnerAt(g.x, g.y)) {
+        window.shared.cells[key] = { o: String(g.id), c: g.color };
+      }
+    }
+    g.lastX = g.x;
+    g.lastY = g.y;
   }
 }
 
@@ -2051,8 +2082,11 @@ function ensureMotionPermission() {
  * · 方向从 0 → ±1（越过死区/滑动阈值）立即走一格，之后按间隔连续走，
  *   回到中立立即停止；所有移动仍经 moveMe 逐格执行，
  *   占地 / Object 拾取 / 交付 / 顶墙判定全部保留；
- * · 携带 Object 时：每轴间隔改用 CARRY_TILT_INTERVAL（270ms），
- *   且 moveMe 内部 250ms 全局闸门继续生效 —— 双轴同时输入也无法绕过减速。
+ * · 携带 Object 时：水平（倾斜）轴间隔改用 CARRY_TILT_INTERVAL（270ms），
+ *   纵向（滑动/键盘）轴保持 180ms 基准；全局减速由 moveMe 内部 250ms
+ *   最小间隔闸门统一控制；双轴同时激活时按「纵纵横」份额轮转
+ *   （纵向 ≈375ms/步）——携带时上下移动保持灵敏，总步频 4 步/秒
+ *   仍比空手（5.5 步/秒）慢约 1.4 倍，追抢平衡不变。
  * ============================================================ */
 const moveInput = {
   hDir: 0,       // 当前水平方向：-1 左 / 0 停 / 1 右
@@ -2062,41 +2096,48 @@ const moveInput = {
   lastAxis: 'v'  // 同帧双就绪时的交替顺序
 };
 
-/* 当前单轴移动间隔：双轴同时激活时翻倍（总步频不变，避免斜向加速）；
- * 携带 Object 时使用 CARRY_TILT_INTERVAL 减速 */
-function moveInterval() {
-  const base = me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL;
+/* 单轴移动间隔：双轴同时激活时翻倍（总步频不变，避免斜向加速）。
+ * 携带 Object 的减速只作用于水平（倾斜）轴；纵向轴保持 TILT_INTERVAL
+ * 基准 —— 携带减速由 moveMe 的 250ms 闸门统一约束，纵向手感不迟钝。 */
+function moveInterval(axis) {
+  const base = (axis === 'h' && me.carryingObject) ? CARRY_TILT_INTERVAL : TILT_INTERVAL;
   return (moveInput.hDir !== 0 && moveInput.vDir !== 0) ? base * 2 : base;
 }
 
-/* 方向刚越过阈值时的「立即走一格」脉冲：按最大间隔（双轴模式的 2×base）
+/* 方向刚越过阈值时的「立即走一格」脉冲：按该轴双轴模式的最大间隔
  * 回拨冷却，保证无论单轴/双轴都立即就绪 */
-function pulseInterval() {
-  return (me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL) * 2;
+function pulseInterval(axis) {
+  return moveInterval(axis) * 2;
 }
 
-/* 执行一步移动（记录时间，交给 moveMe 逐格执行），并把另一轴的
- * 到点时间与本次移动对齐：若另一轴也激活且将在半个周期内到点，
+/* 携带 + 双轴激活时的步频份额轮转计数器：每 3 份里纵向拿 2 份
+ * （纵纵横），保证携带时上下移动保持灵敏（见 updateMovement） */
+let carryShareSeq = 0;
+
+/* 执行一步移动（交给 moveMe 逐格执行，成功才回拨该轴计时），并把另一轴
+ * 的到点时间与本次移动对齐：若另一轴也激活且将在半个周期内到点，
  * 顺延到本步后半个周期 —— 双轴均匀交替，节奏平滑、总步频不变、
- * 不会出现两轴几乎同时走格造成的停顿-爆发节奏或异常加速 */
+ * 不会出现两轴几乎同时走格造成的停顿-爆发节奏或异常加速。
+ * 被携带闸门/顶墙拦下的请求不回拨计时 → 下一帧立即重试，
+ * 实际步频紧贴 250ms 闸门而不是空等一个整周期。
+ * 返回是否真正走出了这一步。 */
 function moveStep(axis, now) {
   moveInput.lastAxis = axis;
-  if (axis === 'h') {
-    moveInput.hLastAt = now;
-    moveMe(moveInput.hDir, 0);
-  } else {
-    moveInput.vLastAt = now;
-    moveMe(0, moveInput.vDir);
+  const moved = axis === 'h' ? moveMe(moveInput.hDir, 0) : moveMe(0, moveInput.vDir);
+  if (moved) {
+    if (axis === 'h') moveInput.hLastAt = now;
+    else moveInput.vLastAt = now;
   }
   const other = axis === 'h' ? 'v' : 'h';
   const otherOn = other === 'h' ? moveInput.hDir !== 0 : moveInput.vDir !== 0;
-  if (!otherOn) return;
-  const half = Math.floor(moveInterval() / 2);          // 双轴模式间隔的一半（单轴 base 值）
+  if (!moved || !otherOn) return moved;
+  const half = Math.floor(moveInterval(other) / 2);   // 另一轴双轴间隔的一半
   const otherLast = other === 'h' ? moveInput.hLastAt : moveInput.vLastAt;
-  if (otherLast < now - half) {                          // 另一轴将在 now+half 之前到点 → 顺延
+  if (otherLast < now - half) {                       // 另一轴将在 now+half 之前到点 → 顺延
     if (other === 'h') moveInput.hLastAt = now - half;
     else moveInput.vLastAt = now - half;
   }
+  return moved;
 }
 
 // 每帧调用：解析双轴输入方向，协调频率后逐格移动
@@ -2109,22 +2150,39 @@ function updateMovement() {
   }
   if (hDir !== moveInput.hDir) {
     moveInput.hDir = hDir;
-    if (hDir !== 0) moveInput.hLastAt = millis() - pulseInterval();   // 越过死区：立即走一格
+    if (hDir !== 0) moveInput.hLastAt = millis() - pulseInterval('h');   // 越过死区：立即走一格
   }
 
   // ── 纵向方向（按住滑动：swipeHold 由 bindSwipe 维护） ──
   const vDir = (!isSpectator() && swipeHold.active && swipeHold.committed) ? swipeHold.dir : 0;
   if (vDir !== moveInput.vDir) {
     moveInput.vDir = vDir;
-    if (vDir !== 0) moveInput.vLastAt = millis() - pulseInterval();   // 刚越过阈值：立即走一格
+    if (vDir !== 0) moveInput.vLastAt = millis() - pulseInterval('v');   // 刚越过阈值：立即走一格
   }
 
   // ── 执行：每帧至多一步（两轴同时就绪 → 交替，另一轴顺延到下一帧） ──
   if (moveInput.hDir === 0 && moveInput.vDir === 0) return;
   const now = millis();
-  const int = moveInterval();
-  const hReady = moveInput.hDir !== 0 && now - moveInput.hLastAt >= int;
-  const vReady = moveInput.vDir !== 0 && now - moveInput.vLastAt >= int;
+
+  // 携带 + 双轴同时激活：总步频由 moveMe 的 250ms 闸门封顶；按「纵纵横」
+  // 份额轮转分配步频（纵向 ≈375ms/步、横向 ≈750ms/步）——携带时上下移动
+  // 保持灵敏（接近空手双轴 367ms 的手感），斜向总步频 4 步/秒与单轴携带
+  // 一致（无异常加速）。被选轴顶墙走不动时立即试另一轴，份额只随成功推进。
+  if (me.carryingObject && moveInput.hDir !== 0 && moveInput.vDir !== 0) {
+    const pickV = (carryShareSeq % 3) < 2;
+    const ok1 = moveStep(pickV ? 'v' : 'h', now);
+    if (!ok1) {
+      const ok2 = moveStep(pickV ? 'h' : 'v', now);
+      if (!ok2) return;   // 两轴都被闸门/顶墙拦下：份额不动，下一帧重试
+    }
+    carryShareSeq = (carryShareSeq + 1) % 3;
+    return;
+  }
+
+  const hInt = moveInterval('h');
+  const vInt = moveInterval('v');
+  const hReady = moveInput.hDir !== 0 && now - moveInput.hLastAt >= hInt;
+  const vReady = moveInput.vDir !== 0 && now - moveInput.vLastAt >= vInt;
   if (hReady && vReady) {
     moveStep(moveInput.lastAxis === 'h' ? 'v' : 'h', now);
   } else if (hReady) {
@@ -3688,6 +3746,7 @@ function draw() {
   updateRender(dt);        // 本机角色 + guests 的视觉坐标平滑追赶
   updateMovement();        // 倾斜（横）+ 按住滑动（纵）双轴协调移动
   healObjects();            // 按本局布局补齐/清理 Object 条目
+  healGuestTrails();        // 联机丢包补偿：补写其他玩家路过的缺失格子（轨迹连续）
   updateGameFlow();         // 局号推进 / 倒计时锁定 / 结束 / 计分
   updateReadyFlow();        // READY 仲裁：全员就绪 → countdown → running
   applyMyBase();            // 应用共享基地分配（开赛前统一落位）

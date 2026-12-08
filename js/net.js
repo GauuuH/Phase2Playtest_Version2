@@ -247,8 +247,20 @@ function _meSnapshot() {
   };
 }
 
+/* pstate 合并发送：moveMe 一次移动会先后写 me.x / me.y / carryingObject
+ * 等多个字段，各触发一次广播。这里把 30ms 内的多次写入合并成一条
+ * pstate，降低公共 broker 的消息量（丢包更少）；心跳（1.5s）与
+ * hello 响应同样走这里，不受影响。 */
+let _publishMePending = false;
 function _publishMe() {
-  _send({ t: 'pstate', id: _myId, me: _meSnapshot() });
+  if (_publishMePending) return;
+  _publishMePending = true;
+  setTimeout(function () {
+    _publishMePending = false;
+    if (_client && _client.connected) {
+      _send({ t: 'pstate', id: _myId, me: _meSnapshot() });
+    }
+  }, 30);
 }
 
 function _upsertGuest(s) {
@@ -321,16 +333,48 @@ function _snapshotGame() {
   };
 }
 
+/* ---------- 写入重发缓冲（qos 0 丢包补偿） ----------
+ * 公共 broker 的 qos 0 消息可能丢失：自己最近写出的 cells / objects
+ * 条目记入缓冲，600ms 后按原始 (ts, sid) 重发一次。接收端按 LWW
+ * 比较时间戳：未被更新过的重发视为同一笔写入，补齐丢掉的着色/状态；
+ * 期间若有更新的写入（他人的后写入 / cells-clear / objs-clear），
+ * 重发因时间戳更旧被自然拒绝，不会覆盖新值。 */
+const _resentCells = new Map();   // key → { value, ts, sid, due }
+const _resentObjs = new Map();
+let _resentTimer = null;
+
+function _resentPending() {
+  const now = Date.now();
+  for (const [key, e] of _resentCells) {
+    if (now - e.ts > 5000) { _resentCells.delete(key); continue; }   // 过期：由 room-state 全量同步兜底
+    if (now < e.due) continue;
+    if (_client && _client.connected) {
+      _resentCells.delete(key);
+      _send({ t: 'cell', id: _myId, key: key, cell: e.value, ts: e.ts, sid: e.sid });
+    }
+  }
+  for (const [key, e] of _resentObjs) {
+    if (now - e.ts > 5000) { _resentObjs.delete(key); continue; }
+    if (now < e.due) continue;
+    if (_client && _client.connected) {
+      _resentObjs.delete(key);
+      _send({ t: 'obj', id: _myId, key: key, obj: e.value, ts: e.ts, sid: e.sid });
+    }
+  }
+}
+
 /* 本地写 cells[key]（cells Proxy 的 set 陷阱调用） */
 function _setCellLocal(key, value) {
   const stamp = _stampNow();
   _stampCell.set(key, stamp);
+  _resentCells.set(key, { value: value, ts: stamp.ts, sid: stamp.sid, due: Date.now() + 600 });
   _send({ t: 'cell', id: _myId, key: key, cell: value, ts: stamp.ts, sid: stamp.sid });
 }
 
 function _setObjLocal(key, value) {
   const stamp = _stampNow();
   _stampObj.set(key, stamp);
+  _resentObjs.set(key, { value: value, ts: stamp.ts, sid: stamp.sid, due: Date.now() + 600 });
   _send({ t: 'obj', id: _myId, key: key, obj: value, ts: stamp.ts, sid: stamp.sid });
 }
 
@@ -347,6 +391,7 @@ function _clearCellsLocal() {
     if (_cmpStamp(stamp, _stampCell.get(k)) >= 0) {
       delete _sharedBacking.cells[k];
       _stampCell.set(k, stamp);
+      _resentCells.delete(k);   // 已清空的键不再重发（LWW 也会拒绝，这里直接移除）
     }
   }
   _send({ t: 'cells-clear', id: _myId, ts: stamp.ts, sid: stamp.sid });
@@ -358,6 +403,7 @@ function _clearObjsLocal() {
     if (_cmpStamp(stamp, _stampObj.get(k)) >= 0) {
       delete _sharedBacking.objects[k];
       _stampObj.set(k, stamp);
+      _resentObjs.delete(k);
     }
   }
   _send({ t: 'objs-clear', id: _myId, ts: stamp.ts, sid: stamp.sid });
@@ -738,10 +784,14 @@ function _startTimers() {
   if (!_heartbeatTimer) {
     _heartbeatTimer = setInterval(_publishMe, _NET.HEARTBEAT_MS);
   }
+  if (!_resentTimer) {
+    _resentTimer = setInterval(_resentPending, 250);   // cell/obj 写入的重发兜底
+  }
 }
 
 function _stopTimers() {
   if (_heartbeatTimer) { clearInterval(_heartbeatTimer); _heartbeatTimer = null; }
+  if (_resentTimer) { clearInterval(_resentTimer); _resentTimer = null; }
 }
 
 /* 离开页面：向房间广播 bye（尽力而为） */
