@@ -82,6 +82,10 @@
  *   双指同时点击画布（<350ms）→ trySteal()：必须空手、目标携带者
  *   曼哈顿距离 ≤ 1、目标 Object 仍为 carried，才写所有权转移；
  *   1.5s 冷却；成功/失败/距离/冷却都有屏幕反馈。
+ *   · 携带者移动减速：携带时倾斜间隔 270ms + 最小移动间隔 250ms
+ *     （空手倾斜移动 180ms/格），空手追抢者约快 1.5 倍，保证追得上；
+ *   · 携带者视觉标识（全体玩家可见）：金色高亮脉冲光环 + 头顶
+ *     “CARRYING 📺” 标签，明确标示该玩家处于可以被 Steal 的状态。
  *   并发（不冒充原子性）：各设备按 (ts, id) 统一裁决出唯一 by，输家自动放下；
  *   已交付的 Object 由交付者本会话守护（assertDelivered），
  *   被迟到的抢夺宣告复活时重新写回 delivered。
@@ -456,12 +460,9 @@ function isMyBaseCell(x, y) {
   return baseOwnerAt(x, y) === myOwnerId();
 }
 
-/* 自己基地 6 格的包围盒中心（世界像素，指向基地的箭头/标签用） */
-function myBaseCenterPx() {
-  const cells = baseCellsFor({ x: me.baseX, y: me.baseY });
-  if (cells.length === 0) {
-    return { x: (me.baseX + 0.5) * CELL, y: (me.baseY + 0.5) * CELL };
-  }
+/* 一组格子的包围盒中心（世界像素）；空数组 → null */
+function cellsCenterPx(cells) {
+  if (!cells || cells.length === 0) return null;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const c of cells) {
     if (c.x < x0) x0 = c.x;
@@ -470,6 +471,13 @@ function myBaseCenterPx() {
     if (c.y > y1) y1 = c.y;
   }
   return { x: (x0 + x1 + 1) / 2 * CELL, y: (y0 + y1 + 1) / 2 * CELL };
+}
+
+/* 自己基地 6 格的包围盒中心（世界像素，指向基地的箭头/标签用） */
+function myBaseCenterPx() {
+  const c = cellsCenterPx(baseCellsFor({ x: me.baseX, y: me.baseY }));
+  if (c) return c;
+  return { x: (me.baseX + 0.5) * CELL, y: (me.baseY + 0.5) * CELL };
 }
 
 /* ---------------- 游戏状态（摄像机等本地状态） ---------------- */
@@ -683,6 +691,11 @@ function resetMyPlayer() {
   game.localStartAt = 0;
   game.lastAllReady = null;
   game.goFlashUntil = 0;
+  lastCarryMoveAt = 0;          // 重置携带移动减速计时
+  lastObjStates = null;         // 重置交付特效检测
+  fx.rings.length = 0;          // 清掉上一局的视觉特效
+  fx.bursts.length = 0;
+  fx.floats.length = 0;
   // 视觉坐标直接落位到基地（回基地不跨图滑行）
   gameState.render.x = (me.baseX != null ? me.baseX : me.x) * CELL + CELL / 2;
   gameState.render.y = (me.baseY != null ? me.baseY : me.y) * CELL + CELL / 2;
@@ -878,10 +891,22 @@ function gameStatusText() {
  * 移动逻辑 —— 唯一入口，与输入方式无关
  * 只写自己的 me；边界检查在这里做（0 ~ GRID-1）。
  * 每次移动只处理“实际进入”的格子：顶墙没动时不触发占地/拾取。
+ * 携带 Object 的玩家移动减速：倾斜间隔 270ms（空手 180ms/格）+
+ * 两次移动最小间隔 250ms（覆盖滑动/键盘）——空手追抢者约比携带者
+ * 快 1.5 倍，保证追得上。
  * ============================================================ */
+const CARRY_MOVE_INTERVAL = 250;   // 携带 Object 时两次移动的最小间隔（ms，覆盖滑动/键盘）
+const CARRY_TILT_INTERVAL = 270;   // 携带 Object 时倾斜移动间隔（空手 180ms → 约 1.5 倍慢）
+let lastCarryMoveAt = 0;
+
 function moveMe(dx, dy) {
   if (!gameIsRunning()) return;   // 比赛未开始 / 已结束：冻结，不能移动
   if (isSpectator()) return;      // 中途加入的观战者不能移动/占地/拾取
+  if (me.carryingObject) {        // 携带减速：未到间隔的移动请求直接丢弃
+    const now = millis();
+    if (now - lastCarryMoveAt < CARRY_MOVE_INTERVAL) return;
+    lastCarryMoveAt = now;
+  }
   const nx = constrain(me.x + dx, 0, GRID - 1);
   const ny = constrain(me.y + dy, 0, GRID - 1);
   if (nx === me.x && ny === me.y) return;   // 没动（顶墙）：不占地、不拾取
@@ -1187,7 +1212,7 @@ function drawCarryBanner() {
   if (!me.carryingObject) return;
   const now = millis();
   const pulse = 0.5 + 0.5 * Math.sin(now / 480);
-  const txt = 'Bring it back to your BASE!';
+  const txt = 'Bring it back to your BASE for 30 Points!';
   textSize(15);
   const tw = textWidth(txt) + 30;
   const th = 36;
@@ -1592,11 +1617,12 @@ function updateTilt() {
   }
 
   const now = millis();
+  const interval = me.carryingObject ? CARRY_TILT_INTERVAL : TILT_INTERVAL;   // 携带减速
   if (dir !== sensors.dir) {
     sensors.dir = dir;
     sensors.lastMoveAt = now;
     moveMe(dir, 0);                      // 刚越过阈值：立即走一格
-  } else if (now - sensors.lastMoveAt >= TILT_INTERVAL) {
+  } else if (now - sensors.lastMoveAt >= interval) {
     sensors.lastMoveAt = now;
     moveMe(dir, 0);                      // 保持倾斜：按固定间隔走格
   }
@@ -1617,12 +1643,22 @@ function tryLockPortrait() {
  * + 3–5px 圆角 + 1px 间隙。被占领的地砖保持同一套倒角，仅底色换成
  * 玩家的调和色；所有权变化时做 150ms 颜色过渡（纯视觉，不触碰
  * 共享状态，不影响同步）。
+ * 视觉特效（纯本地渲染，不进同步状态）：占领时同色扩散圈、
+ * 交付时粒子爆发 + “+30” 浮动数字、基地多层柔边光晕（呼吸）。
  * ============================================================ */
 
 /* 每格领地易主的视觉过渡状态（key → {from,to,t0,dur}） */
 const cellVisual = {
   lastOwner: new Map(),
   trans: new Map()
+};
+
+/* 视觉特效队列（纯本地渲染，不进同步状态）：
+ * rings = 占领扩散圈；bursts = 交付粒子；floats = 浮动 “+30” */
+const fx = {
+  rings: [],    // { x, y, col:[r,g,b], t0 }
+  bursts: [],   // { x, y, col:[r,g,b], t0 }
+  floats: []    // { x, y, text, col:[r,g,b], t0 }
 };
 
 function cellVisualColor(x, y, ownerId, target) {
@@ -1636,6 +1672,16 @@ function cellVisualColor(x, y, ownerId, target) {
     const from = (t && t.to) ? t.to : target;
     cellVisual.trans.set(key, { from: from, to: target, t0: now, dur: CELL_TAKE_MS });
     cellVisual.lastOwner.set(key, ownerId);
+    // 占领扩散特效：易主到新主人时播同色扩散圈。
+    // lastO === undefined 表示首次观测（中途加入/重载）→ 不播，
+    // 避免整张已有地图瞬间爆一圈特效。
+    if (ownerId && lastO !== undefined) {
+      const idx = colorIdxOfPlayer(ownerId);
+      if (idx >= 0) {
+        fx.rings.push({ x: x, y: y, col: PALETTE[((idx % PALETTE.length) + PALETTE.length) % PALETTE.length], t0: now });
+        if (fx.rings.length > 64) fx.rings.shift();
+      }
+    }
     return from;
   }
 
@@ -1701,6 +1747,124 @@ function drawBorder() {
   stroke(255, 255, 255, 60);
   strokeWeight(2);
   rect(0.5, 0.5, WORLD_W - 1, WORLD_H - 1);
+}
+
+/* ============================================================
+ * 视觉特效（纯本地渲染，不同步）
+ * ============================================================ */
+
+/* 占领扩散：格子上同色光晕 + 向外扩散的圆角描边（450ms 淡出） */
+function drawCaptureRings() {
+  const now = millis();
+  for (let i = fx.rings.length - 1; i >= 0; i--) {
+    const r = fx.rings[i];
+    const age = now - r.t0;
+    if (age > 450) { fx.rings.splice(i, 1); continue; }
+    const k = age / 450;
+    const cx = (r.x + 0.5) * CELL;
+    const cy = (r.y + 0.5) * CELL;
+    // 内层同色光晕
+    noStroke();
+    fill(r.col[0], r.col[1], r.col[2], 70 * (1 - k));
+    rect(cx - CELL * 0.32, cy - CELL * 0.32, CELL * 0.64, CELL * 0.64, 8);
+    // 向外扩散的描边
+    noFill();
+    stroke(r.col[0], r.col[1], r.col[2], 200 * (1 - k));
+    strokeWeight(2.5 * (1 - k) + 0.5);
+    const s = CELL * (0.45 + k * 1.0);
+    rect(cx - s / 2, cy - s / 2, s, s, 10);
+    noStroke();
+  }
+}
+
+/* 每帧检测 Object 状态跃迁到 delivered → 在交付者的基地播放
+ * 粒子爆发 + “+30” 浮动数字。所有设备按同一规则看到交付特效
+ * （位置 = 交付者基地 6 格中心），无需额外同步。 */
+let lastObjStates = null;
+function watchDeliveries() {
+  const objs = window.shared.objects || {};
+  if (!lastObjStates) lastObjStates = {};
+  for (const k in objs) {
+    const o = objs[k];
+    const cur = o ? o.state : null;
+    const prev = lastObjStates[k];
+    if (cur === 'delivered' && prev !== 'delivered') {
+      spawnDeliverFx(o.by);
+    }
+    lastObjStates[k] = cur;
+  }
+  // 清理不在布局里的陈旧记录
+  for (const k in lastObjStates) {
+    if (!(k in objs)) delete lastObjStates[k];
+  }
+}
+
+function spawnDeliverFx(byId) {
+  if (!byId) return;
+  const g = window.shared.game;
+  const bases = (g && g.bases && typeof g.bases === 'object') ? g.bases : null;
+  const b = bases ? bases[byId] : null;
+  let bx, by;
+  if (b && typeof b.x === 'number' && typeof b.y === 'number') {
+    bx = b.x; by = b.y;
+  } else if (String(byId) === myOwnerId() && me.baseX != null) {
+    bx = me.baseX; by = me.baseY;
+  } else {
+    const gs = window.guests || [];
+    const gt = gs.find((gg) => String(gg.id) === String(byId));
+    if (!gt || gt.baseX == null || gt.baseY == null) return;
+    bx = gt.baseX; by = gt.baseY;
+  }
+  const center = cellsCenterPx(baseCellsFor({ x: bx, y: by }))
+    || { x: (bx + 0.5) * CELL, y: (by + 0.5) * CELL };
+  const idx = colorIdxOfPlayer(byId);
+  const col = idx >= 0
+    ? PALETTE[((idx % PALETTE.length) + PALETTE.length) % PALETTE.length]
+    : [255, 209, 102];
+  fx.bursts.push({ x: center.x, y: center.y, col: col, t0: millis() });
+  fx.floats.push({ x: center.x, y: center.y - CELL * 0.5, text: '+30', col: col, t0: millis() });
+  if (fx.bursts.length > 16) fx.bursts.shift();
+  if (fx.floats.length > 16) fx.floats.shift();
+}
+
+/* 交付特效：中心闪光 + 向四周飞散的同色粒子（900ms）+ 上浮 “+30”（1100ms） */
+function drawDeliverFx() {
+  const now = millis();
+  for (let i = fx.bursts.length - 1; i >= 0; i--) {
+    const b = fx.bursts[i];
+    const age = now - b.t0;
+    if (age > 900) { fx.bursts.splice(i, 1); continue; }
+    const k = age / 900;
+    // 中心闪光
+    const flash = Math.sin(Math.min(k * 1.6, 1) * PI);
+    noStroke();
+    fill(255, 255, 210, 150 * flash);
+    circle(b.x, b.y, CELL * 0.8 * (1 + k * 0.6));
+    // 向四周飞散的同色粒子
+    for (let p = 0; p < 12; p++) {
+      const ang = (p / 12) * TWO_PI + i * 0.7;
+      const dist = CELL * (0.25 + k * 1.15);
+      const px = b.x + Math.cos(ang) * dist;
+      const py = b.y + Math.sin(ang) * dist;
+      fill(b.col[0], b.col[1], b.col[2], 230 * (1 - k));
+      circle(px, py, Math.max(1.5, 5.5 * (1 - k)));
+    }
+  }
+  for (let i = fx.floats.length - 1; i >= 0; i--) {
+    const f = fx.floats[i];
+    const age = now - f.t0;
+    if (age > 1100) { fx.floats.splice(i, 1); continue; }
+    const k = age / 1100;
+    const y = f.y - k * CELL * 0.95;
+    const a = k < 0.7 ? 1 : 1 - (k - 0.7) / 0.3;
+    textAlign(CENTER, CENTER);
+    textSize(24);
+    noStroke();
+    fill(0, 0, 0, 160 * a);
+    text(f.text, f.x + 1.5, y + 1.5);
+    fill(f.col[0], f.col[1], f.col[2], 255 * a);
+    text(f.text, f.x, y);
+  }
 }
 
 /* 地面上的 Object（state = ground 才画）：Emoji 泡泡
@@ -1833,12 +1997,20 @@ function drawBaseBlock(cells, colorIdx, isSelf, mineCarrying) {
     tileCol = baseCol;
   }
 
-  // 光晕：两层柔和色光向外溢出包围盒（呼吸）
+  // 光晕：多层嵌套柔边（从外向内逐层加深，模拟高斯衰减）——
+  // 避免单层硬边缘直接卡在相邻格子一半的位置
   noStroke();
-  fill(baseCol[0], baseCol[1], baseCol[2], glowA * 0.4);
-  rect(bx - CELL * 1.1, by - CELL * 1.1, bw + CELL * 2.2, bh + CELL * 2.2, 20);
-  fill(baseCol[0], baseCol[1], baseCol[2], glowA * 0.85);
-  rect(bx - CELL * 0.6, by - CELL * 0.6, bw + CELL * 1.2, bh + CELL * 1.2, 14);
+  const glowLayers = [
+    { pad: CELL * 1.25, r: 28, a: 0.10 },
+    { pad: CELL * 1.00, r: 24, a: 0.16 },
+    { pad: CELL * 0.72, r: 18, a: 0.26 },
+    { pad: CELL * 0.44, r: 12, a: 0.42 },
+    { pad: CELL * 0.22, r: 8,  a: 0.60 }
+  ];
+  for (const L of glowLayers) {
+    fill(baseCol[0], baseCol[1], baseCol[2], glowA * L.a);
+    rect(bx - L.pad, by - L.pad, bw + L.pad * 2, bh + L.pad * 2, L.r);
+  }
 
   // 6 格地砖（与普通地砖一致的倒角风格）
   for (const c of cells) {
@@ -1896,6 +2068,22 @@ function drawOnePlayer(cx, cy, col, objId, colorIdx, isSelf) {
   strokeWeight(isSelf ? 3 : 2);
   circle(cx, cy, CELL * 0.66);
 
+  // 携带 Object 的高亮光环：金色脉冲圈 + 向外扩散的波纹（全体玩家可见，
+  // 明确标示该玩家处于可以被 Steal 的状态）
+  if (objId) {
+    const t = millis() / 1000;
+    const hp = 0.5 + 0.5 * Math.sin(t * 6);
+    noFill();
+    stroke(255, 209, 102, 90 + 110 * hp);
+    strokeWeight(3);
+    circle(cx, cy, CELL * (0.74 + 0.05 * hp));
+    const rip = (t % 1.1) / 1.1;
+    stroke(255, 209, 102, 150 * (1 - rip));
+    strokeWeight(2);
+    circle(cx, cy, CELL * (0.8 + rip * 0.75));
+    noStroke();
+  }
+
   // 编号徽章（30 人颜色相近时仍可区分，编号 = 颜色下标 + 1）
   const num = String(((colorIdx % PALETTE.length) + PALETTE.length) % PALETTE.length + 1);
   noStroke();
@@ -1920,6 +2108,19 @@ function drawOnePlayer(cx, cy, col, objId, colorIdx, isSelf) {
     const y0 = cy - (isSelf ? CELL * 0.85 : CELL * 0.68);
     const s = isSelf ? CELL * 0.46 : CELL * 0.4;
     drawEmojiBubble(objectEmoji(objId), cx, y0, s, millis(), 2.2);
+
+    // “CARRYING 📺” 小标签（Emoji 上方，全体玩家可见）
+    const label = 'CARRYING ' + objectEmoji(objId);
+    textSize(10);
+    const lw = textWidth(label) + 12;
+    const lh = 16;
+    const ly = y0 - s * 0.75;
+    noStroke();
+    fill(0, 0, 0, 155);
+    rect(cx - lw / 2, ly - lh / 2, lw, lh, 8);
+    fill(255, 225, 140);
+    textAlign(CENTER, CENTER);
+    text(label, cx, ly + 0.5);
   }
 }
 
@@ -2563,6 +2764,7 @@ function draw() {
   ensureMyColor();          // 连接后：分配颜色、解决颜色冲突
   resolveObjectConflicts(); // 裁决回滚：抢拾/被抢的输家自动放下
   assertDelivered();        // 守护已交付的 Object 不被迟到宣告复活
+  watchDeliveries();        // 检测交付跃迁 → 粒子 + “+30”（纯本地视觉）
   updateJoinButton();
   updateReadyButton();
   updateNetStatus();        // 底部状态行：连接状态/失败提示
@@ -2572,10 +2774,12 @@ function draw() {
   push();
   translate(-gameState.camera.x, -gameState.camera.y); // 摄像机跟随
   drawTiles();
+  drawCaptureRings();       // 占领扩散圈（世界坐标，跟随摄像机）
   drawBorder();
   drawBases();
   drawObjects();
   drawPlayers();
+  drawDeliverFx();          // 交付粒子 + 浮动 “+30”（世界坐标）
   pop();
 
   drawBaseArrow();          // 指向自己基地的箭头 + YOUR BASE 标签
