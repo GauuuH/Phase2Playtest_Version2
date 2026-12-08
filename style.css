@@ -350,3 +350,35 @@ body {
   height: 52px;
   font-size: 17px;
 }
+
+/* 排行榜页脚两个按钮的间距（CLOSE + PLAY AGAIN） */
+#results-footer {
+  gap: 10px;
+}
+
+/* ---- Movement Traces：轨迹画面排行榜入口（低调贴边小按钮，不干扰画面主体） ---- */
+.trace-results-btn {
+  position: fixed;
+  right: 14px;
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: 20;                 /* 低于结算覆盖层（30），高于游戏画面 */
+  padding: 9px 18px;
+  border: 1px solid rgba(154, 163, 178, 0.35);
+  border-radius: 20px;
+  background: rgba(23, 27, 34, 0.55);
+  color: #c6ccd8;
+  font-size: 13px;
+  font-family: inherit;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  transition: background 0.25s ease, border-color 0.25s ease;
+}
+
+.trace-results-btn:active {
+  background: rgba(52, 58, 67, 0.75);
+  border-color: rgba(198, 204, 216, 0.6);
+}
+
+.trace-results-btn[hidden] { display: none; }

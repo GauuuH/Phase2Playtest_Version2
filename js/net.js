@@ -25,8 +25,10 @@
  *   obj          Object 状态写入 objects[objId] = { state, by }
  *   objs-clear   清空 Object（PLAY AGAIN）
  *   game         赛制写入 game = { phase, round, startAt }
+ *   trace        运动轨迹事件（round + seq + 坐标 + 相对本局开始的时间戳，
+ *                每客户端广播自己的真实移动，接收端按 seq 去重、按局号过滤）
  *   room-ping    请求房间快照（刚连上时发）
- *   room-state   房间快照（cells/objects/game，带每个键的写入时间戳）
+ *   room-state   房间快照（cells/objects/game/当前局轨迹，带每个键的写入时间戳）
  *
  * 一致性：公共 broker 没有中央裁决，每个写入带 (ts, id) 时间戳，
  * 所有设备用同一规则收敛——先比 ts、再比 id 字符串，较大者胜，
@@ -74,6 +76,99 @@ let _replacingGame = false;  // window.shared.game 整体替换时，抑制逐�
 const _stampCell = new Map();
 const _stampObj = new Map();
 let _stampGame = { ts: 0, sid: '' };
+
+/* ---------- 运动轨迹（Movement Traces） ----------
+ * · 每个客户端在正式比赛中记录并广播自己的移动事件（t:'trace'，
+ *   含局号 round / 玩家 id / 递增序号 seq / 坐标 / 相对本局开始的时间戳），
+ *   不依赖低频位置快照推断路径；一条消息约 80 字节，qos 0；
+ * · 接收端按 (round, id, seq) 去重，乱序容忍（渲染时按 seq 排序），
+ *   局号不符直接丢弃 —— 防止重复/乱序消息与上一局数据混入；
+ * · 轨迹统一写入 window.traceAll[round][id] = [ {seq,x,y,ts}, ... ]
+ *   （sketch.js 创建与渲染）；room-state 快照携带当前局轨迹，供
+ *   重连/中途加入的设备补全。 */
+
+let _traceRound = -1;   // 当前接受轨迹事件的局号
+
+function _traceEnsureStore() {
+  if (!window.traceAll) window.traceAll = {};
+  return window.traceAll;
+}
+
+/* 局号切换（sketch.js 新局重置与远端 game 消息都会触发）：清空轨迹库 */
+function _traceOnRoundChange(round) {
+  round = Math.floor(Number(round));
+  if (!isFinite(round)) round = 0;
+  if (round === _traceRound) return;
+  _traceRound = round;
+  const all = _traceEnsureStore();
+  for (const k of Object.keys(all)) delete all[k];
+}
+window.netTraceSetRound = _traceOnRoundChange;
+
+/* 本机移动 → 广播轨迹事件（未连接时不发，本地记录由 sketch.js 保存） */
+function _traceSendLocal(round, seq, x, y, ts) {
+  if (_client && _client.connected) {
+    _send({ t: 'trace', id: _myId, round: round, seq: seq, x: x, y: y, ts: ts });
+  }
+}
+window.netTraceSend = _traceSendLocal;
+
+/* 应用一条远端轨迹事件：局号/字段校验 + 按 seq 去重；返回是否有变化 */
+function _applyTrace(msg) {
+  if (!msg || msg.id === _myId) return false;
+  const round = Math.floor(Number(msg.round));
+  if (!isFinite(round) || round !== _traceRound) return false;   // 非本局数据：丢弃
+  if (typeof msg.seq !== 'number' || typeof msg.x !== 'number' || typeof msg.y !== 'number') return false;
+  const x = Math.floor(msg.x), y = Math.floor(msg.y);
+  if (x < 0 || x > 23 || y < 0 || y > 23) return false;
+  const all = _traceEnsureStore();
+  const r = all[round] || (all[round] = {});
+  const id = String(msg.id);
+  const pts = r[id] || (r[id] = []);
+  const seq = Math.floor(msg.seq);
+  for (let i = 0; i < pts.length; i++) {
+    if (pts[i].seq === seq) return false;   // 重复消息（含 room-state 与直播重发）
+  }
+  pts.push({
+    seq: seq,
+    x: x,
+    y: y,
+    ts: (typeof msg.ts === 'number' && msg.ts >= 0) ? Math.round(msg.ts) : 0
+  });
+  return true;
+}
+
+/* room-state 里的轨迹批量应用（重连/中途加入补全） */
+function _applyTraceBundle(bundle) {
+  if (!bundle || typeof bundle !== 'object') return false;
+  let changed = false;
+  for (const roundKey of Object.keys(bundle)) {
+    const r = bundle[roundKey];
+    if (!r || typeof r !== 'object') continue;
+    for (const id of Object.keys(r)) {
+      const pts = r[id];
+      if (!Array.isArray(pts)) continue;
+      for (const p of pts) {
+        if (!p || typeof p !== 'object') continue;
+        if (_applyTrace({ id: id, round: Number(roundKey), seq: p.seq, x: p.x, y: p.y, ts: p.ts })) {
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* 当前局轨迹快照（room-state 用） */
+function _traceSnapshot() {
+  if (_traceRound < 0) return {};
+  const all = window.traceAll || {};
+  const r = all[_traceRound];
+  if (!r || typeof r !== 'object') return {};
+  const out = {};
+  out[_traceRound] = r;
+  return out;
+}
 
 function _stampNow() {
   return { ts: Date.now(), sid: _myId };
@@ -296,6 +391,8 @@ function _applyGame(g, stamp) {
     for (const k of Object.keys(cur)) delete cur[k];
     Object.assign(cur, g);
   } finally { _applyingRemote = false; }
+  // 局号切换：清空轨迹库（防止上一局轨迹混入），同步轨迹接受局号
+  if (g && typeof g.round === 'number') _traceOnRoundChange(g.round);
   return true;
 }
 
@@ -325,7 +422,7 @@ function _applyObjsClear(stamp) {
   return changed;
 }
 
-/* 房间快照（cells/objects/game 全量 + 时间戳） */
+/* 房间快照（cells/objects/game/当前局轨迹 全量 + 时间戳） */
 function _roomStateMsg() {
   const cells = [];
   for (const k of Object.keys(_sharedBacking.cells)) {
@@ -342,6 +439,7 @@ function _roomStateMsg() {
     id: _myId,
     cells: cells,
     objects: objects,
+    traces: _traceSnapshot(),
     game: { g: _snapshotGame(), ts: _stampGame.ts, sid: _stampGame.sid }
   };
 }
@@ -365,6 +463,7 @@ function _onMessage(msg) {
       }
     }
     if (msg.game && _applyGame(msg.game.g, { ts: msg.game.ts, sid: msg.game.sid })) changed = true;
+    if (msg.traces && _applyTraceBundle(msg.traces)) changed = true;
     /* 收敛回广播：若本地状态因该快照发生了变化（例如重连设备带回了
      * 离线期间的本地写入，或本机缺少某些键），把自己的最新状态广播
      * 回去，让所有设备继续收敛。应用后无变化则不再回发（避免循环）。 */
@@ -400,6 +499,9 @@ function _onMessage(msg) {
       break;
     case 'game':
       _applyGame(msg.game, { ts: msg.ts, sid: msg.sid });
+      break;
+    case 'trace':
+      _applyTrace(msg);
       break;
     case 'room-ping':
       _send(_roomStateMsg());

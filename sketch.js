@@ -131,6 +131,19 @@
  *     PLAY AGAIN 后按新基地/人数重新生成；
  *   · Emoji 仅作视觉：id → OBJECT_EMOJIS 下标映射，不进入同步逻辑。
  *
+ * ── Movement Traces（比赛结束视觉系统） ──
+ *   · 每局从 running 开始记录所有参与者的真实移动轨迹（起点 + 每步实际
+ *     进入的新格子，ts 相对本局开始），本地保存于 traceAll[round][id]；
+ *   · 联机：每个客户端记录并广播自己的移动事件（t:'trace'，含局号、
+ *     玩家 ID、递增序号、坐标、时间戳；约 80 字节/条、qos 0），接收端
+ *     按 (round,id,seq) 去重、乱序容忍、局号过滤；room-state 快照携带
+ *     本局轨迹供重连设备补全 —— 不依赖低频位置快照推断路径；
+ *   · ended → 隐藏全部游戏 UI，纯色深色背景（#171B22）上把 24×24 地图
+ *     等比例完整映射到屏幕，按统一时间轴把整局约 120 秒移动历史压缩成
+ *     ~8 秒轨迹重绘动画（仅水平/垂直线段、玩家本色、轻微透明叠加），
+ *     动画结束保留静态艺术画面；RESULTS 按钮查看原排行榜，PLAY AGAIN 不变；
+ *   · 新一局自动清空轨迹数据，杜绝不同 Round 轨迹混合。
+ *
  * ── 操作方式（手机） ──
  *   · Swipe & Hold：按住屏幕向上/向下滑动 → 纵向持续移动（松开立即停止）；
  *     与左右倾斜可同时生效（斜向移动），双轴同时输入不会加快总步频
@@ -947,6 +960,7 @@ function resetMyPlayer() {
   fx.rings.length = 0;          // 清掉上一局的视觉特效
   fx.bursts.length = 0;
   fx.floats.length = 0;
+  traceClearStore();            // 清理上一局运动轨迹（避免不同 Round 轨迹混合）
   // 视觉坐标直接落位到基地（回基地不跨图滑行），摄像机同步立即到位
   gameState.render.x = (me.baseX != null ? me.baseX : me.x) * CELL + CELL / 2;
   gameState.render.y = (me.baseY != null ? me.baseY : me.y) * CELL + CELL / 2;
@@ -983,6 +997,9 @@ function updateGameFlow() {
     // （不可占领、不计分），captureCell 内部会自动跳过；单机/诊断模式
     // 保持原有的出生格占地行为。观战者不占地。
     if (!isSpectator() && me.baseX != null && me.baseY != null) captureCell(me.baseX, me.baseY);
+    // 运动轨迹：本局序号归零，记录起始位置（ts=0，轨迹完整）
+    traceSeq.reset();
+    tracePush(me.baseX != null ? me.baseX : me.x, me.baseY != null ? me.baseY : me.y, 0);
   } else if (phase !== 'running') {
     game.lastPhase = phase;
     game.localRound = round;
@@ -1153,6 +1170,52 @@ const CARRY_MOVE_INTERVAL = 250;   // 携带 Object 时两次移动的最小间�
 const CARRY_TILT_INTERVAL = 270;   // 携带 Object 时倾斜移动间隔（空手 180ms → 约 1.5 倍慢）
 let lastCarryMoveAt = 0;
 
+/* ============================================================
+ * 运动轨迹记录（Movement Traces）—— 数据层
+ * · 全局轨迹库 window.traceAll[round][playerId] = [ {seq, x, y, ts}, ... ]：
+ *    每局从 0 编号（起点 seq 0 / ts 0），只在实际进入新格子时记录；
+ *    ts = 相对本局开始（shared.game.startAt）的毫秒时间戳；
+ * · 联机：每次移动经 netTraceSend() 广播轻量 trace 事件（net.js 负责
+ *    去重 / 乱序容忍 / 局号过滤），所有设备最终看到同一份轨迹；
+ * · 新一局开始时整体清空，杜绝不同 Round 的轨迹混合。
+ * ============================================================ */
+window.traceAll = window.traceAll || {};   // round → playerId → 轨迹点数组
+const traceSeq = { next: 0, reset: function () { this.next = 0; } };
+
+/* 相对本局开始的时间戳（以共享 startAt 为基准，各设备同一时间轴） */
+function traceTimestamp() {
+  const g = window.shared.game;
+  const base = (g && typeof g.startAt === 'number' && g.startAt > 0)
+    ? g.startAt : (game.localStartAt || Date.now());
+  return Math.max(0, Math.round(Date.now() - base));
+}
+
+/* 记录本机一个轨迹点（仅在正式比赛中、且确实进入新格子时调用） */
+function tracePush(x, y, ts) {
+  const g = window.shared.game;
+  if (!g || g.phase !== 'running') return;   // 只在比赛中记录（结束/大厅不记录）
+  if (isSpectator()) return;
+  const round = typeof g.round === 'number' ? g.round : 0;
+  const mine = myOwnerId();
+  if (!mine) return;
+  const all = window.traceAll || (window.traceAll = {});
+  const r = all[round] || (all[round] = {});
+  const pts = r[mine] || (r[mine] = []);
+  pts.push({ seq: traceSeq.next, x: x, y: y, ts: ts });
+  if (typeof netTraceSend === 'function') {
+    netTraceSend(round, traceSeq.next, x, y, ts);   // 广播自己的移动事件（轻量）
+  }
+  traceSeq.next++;
+}
+
+/* 新一局：清空全部轨迹并同步联机层的局号 */
+function traceClearStore() {
+  const all = window.traceAll || (window.traceAll = {});
+  for (const k of Object.keys(all)) delete all[k];
+  traceSeq.reset();
+  if (typeof netTraceSetRound === 'function') netTraceSetRound(gameRound());
+}
+
 function moveMe(dx, dy) {
   if (!gameIsRunning()) return;   // 比赛未开始 / 已结束：冻结，不能移动
   if (isSpectator()) return;      // 中途加入的观战者不能移动/占地/拾取
@@ -1169,6 +1232,7 @@ function moveMe(dx, dy) {
   captureCell(nx, ny);   // 空手时占领（携带 Object 时内部跳过）
   tryPickup(nx, ny);     // 空手进入 Object 格 → 自动尝试拾取
   tryDeliver(nx, ny);    // 携带回到自己基地 → 自动交付
+  tracePush(nx, ny, traceTimestamp());   // 运动轨迹：只记录实际进入的新格子
 }
 
 /* ============================================================
@@ -1525,7 +1589,8 @@ let resultsShown = false;
 function updateResultsOverlay() {
   const overlay = document.getElementById('results-overlay');
   if (!overlay) return;
-  if (gamePhase() === 'ended') {
+  if (gamePhase() === 'ended' && !tracesModeActive()) {
+    // 轨迹模式之外的兜底：保持原有的自动显示行为
     if (!resultsShown) {
       resultsShown = true;
       overlay.hidden = false;      // 先显示再构建：布局尺寸此时才可测量
@@ -2985,6 +3050,8 @@ function bindInput() {
   bindReady();
   bindHowTo();
   bindPlayAgain();
+  bindTraceResultsButton();     // Movement Traces：轨迹完成后打开排行榜
+  bindResultsClose();           // 排行榜面板内关闭 → 回到轨迹画面
 
   window.addEventListener('deviceorientation', onDeviceOrientation);
 
@@ -3048,6 +3115,272 @@ function bindPlayAgain() {
   btn.addEventListener('click', () => {
     const rb = document.getElementById('btn-ready');
     if (rb && !rb.disabled) rb.click();
+  });
+}
+
+/* ============================================================
+ * MOVEMENT TRACES —— 比赛结束视觉系统（Minimalist Generative Art）
+ * · ended 后：隐藏全部游戏 UI 与游戏世界，画布切到纯色深色背景，
+ *   24×24 地图等比例完整映射到屏幕，只绘制所有参与者的真实移动轨迹
+ *   （沿格子中心、仅水平/垂直线段、各玩家本色、轻微透明叠加）；
+ * · 先做短暂同步等待（吸收在途的轨迹事件），再把整局约 120 秒的
+ *   移动历史按统一时间轴压缩成约 8 秒的绘制动画；动画结束后保留
+ *   静态轨迹画面，不自动返回游戏界面；
+ * · 无有效轨迹数据时正常显示结束画面（跳过动画）；
+ * · 排行榜保留在 RESULTS 按钮里（轨迹动画完成后出现），PLAY AGAIN 不变。
+ * ============================================================ */
+const TRACE_BG        = '#171B22';   // 轨迹画面纯色深色背景
+const TRACE_GRACE_MS  = 2000;        // 结束后的轨迹同步等待（吸收在途消息）
+const TRACE_ANIM_MS   = 8000;        // 轨迹绘制动画时长（120s 历史压缩到 8s）
+const TRACE_ALPHA     = 165;         // 线条透明度（叠加层次感）
+const TRACE_LINE_PX   = 3;           // 线条屏幕宽度（px）
+
+const tracesView = {
+  active: false,       // 轨迹模式是否激活
+  round: -1,           // 对应的局号
+  enteredAt: 0,        // 进入 ended 的本地时刻
+  animStartAt: 0,      // 动画开始时刻（0 = 还在同步等待）
+  done: false,         // 动画是否播完（静态画面）
+  animBuffer: null,    // 动画复用离屏缓冲（p5.Graphics，每帧按 animT 重画）
+  staticBuffer: null   // 动画结束后的静态轨迹缓存（p5.Graphics，只画一次）
+};
+
+function tracesModeActive() {
+  return tracesView.active && gamePhase() === 'ended';
+}
+
+/* 隐藏 / 恢复游戏外围 UI（按钮、状态行、结算层）并立即适配画布尺寸 */
+function setTraceChrome(hidden) {
+  const controls = document.getElementById('controls');
+  if (controls) controls.style.display = hidden ? 'none' : '';
+  const status = document.getElementById('net-status');
+  if (status) status.style.display = hidden ? 'none' : '';
+  if (hidden) {
+    const ov = document.getElementById('results-overlay');
+    if (ov && !ov.hidden) { ov.hidden = true; resultsShown = false; }
+  }
+  // 轨迹入口按钮：进入/退出轨迹模式都先隐藏，仅由 updateTraceResultsButton
+  // 在动画完成后按需显示（退出后不再进入该函数，必须在这里复位）
+  const traceBtn = document.getElementById('btn-trace-results');
+  if (traceBtn) traceBtn.hidden = true;
+  // chrome 隐藏后画布区域变大：立即重设画布，轨迹画面不留旧尺寸
+  const holder = document.getElementById('canvas-container');
+  if (holder && typeof resizeCanvas === 'function') {
+    try { resizeCanvas(holder.clientWidth, holder.clientHeight); } catch (e) { /* 忽略 */ }
+  }
+}
+
+/* 每帧调用：轨迹模式生命周期（ended 进入 → 同步等待 → 动画 → 静态；
+ * 新一局（PLAY AGAIN）→ 退出并恢复正常游戏画面） */
+function updateTracesMode() {
+  const p = gamePhase();
+  if (p === 'ended') {
+    if (!tracesView.active) {
+      tracesView.active = true;
+      tracesView.round = gameRound();
+      tracesView.enteredAt = Date.now();
+      tracesView.animStartAt = 0;
+      tracesView.done = false;
+      tracesView.animBuffer = null;
+      tracesView.staticBuffer = null;
+      setTraceChrome(true);
+    } else if (!tracesView.animStartAt && Date.now() - tracesView.enteredAt >= TRACE_GRACE_MS) {
+      // 同步等待结束：无有效轨迹 → 直接进入静态画面（不空播 8 秒）
+      tracesView.animStartAt = Date.now();
+      if (traceTimeline(tracePlayersForRound(tracesView.round)).segments === 0) {
+        tracesView.done = true;
+      }
+    } else if (tracesView.animStartAt && !tracesView.done &&
+               Date.now() - tracesView.animStartAt >= TRACE_ANIM_MS) {
+      tracesView.done = true;
+    }
+  } else if (tracesView.active && gameRound() !== tracesView.round) {
+    tracesView.active = false;      // PLAY AGAIN / 新局
+    tracesView.done = false;
+    tracesView.animStartAt = 0;
+    tracesView.animBuffer = null;
+    tracesView.staticBuffer = null;
+    setTraceChrome(false);
+  }
+}
+
+/* 本局各玩家轨迹（按 seq 排序；只取真实记录数据） */
+function tracePlayersForRound(round) {
+  const all = window.traceAll || {};
+  const r = all[round];
+  if (!r) return [];
+  const list = [];
+  for (const id of Object.keys(r)) {
+    const pts = (r[id] || []).slice().sort((a, b) => a.seq - b.seq);
+    if (pts.length > 0) list.push({ id: id, pts: pts });
+  }
+  return list;
+}
+
+/* 统一时间轴：所有玩家轨迹点的最早/最晚时间 + 有效段数（只统计相邻格连线） */
+function traceTimeline(players) {
+  let t0 = Infinity, t1 = -Infinity, segments = 0;
+  for (const p of players) {
+    const pts = p.pts;
+    for (let i = 0; i < pts.length; i++) {
+      const t = pts[i].ts;
+      if (t < t0) t0 = t;
+      if (t > t1) t1 = t;
+    }
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) === 1) segments++;
+    }
+  }
+  return {
+    t0: isFinite(t0) ? t0 : 0,
+    t1: isFinite(t1) && t1 > 0 ? t1 : 0,
+    segments: segments
+  };
+}
+
+/* 玩家轨迹颜色：沿用该玩家原本分配的颜色；找不到时用中性灰 */
+function traceColorOf(id) {
+  const idx = colorIdxOfPlayer(id);
+  return idx >= 0
+    ? PALETTE[((idx % PALETTE.length) + PALETTE.length) % PALETTE.length]
+    : [198, 204, 216];
+}
+
+/* 画一条轨迹（ctx 为 p5 实例或 p5.Graphics）：
+ * · 只连接相邻格（曼哈顿距离 = 1）→ 纯水平/垂直线段；
+ * · 非相邻（丢包/断线造成的缺口）断开，绝不画对角线；
+ * · 只画到达时间 ≤ animT 的段（按时间顺序生长）；起点画一个小圆点。 */
+function traceDrawOne(ctx, pts, col, animT, strokeW, drawHead) {
+  ctx.stroke(col[0], col[1], col[2], TRACE_ALPHA);
+  ctx.strokeWeight(strokeW);
+  ctx.strokeCap(ROUND);
+  ctx.strokeJoin(ROUND);
+  ctx.noFill();
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) !== 1) continue;   // 只连相邻格
+    if (b.ts > animT) continue;
+    ctx.line((a.x + 0.5) * CELL, (a.y + 0.5) * CELL,
+             (b.x + 0.5) * CELL, (b.y + 0.5) * CELL);
+  }
+  const p0 = pts[0];
+  if (p0 && p0.ts <= animT) {
+    ctx.noStroke();
+    ctx.fill(col[0], col[1], col[2], 230);
+    ctx.circle((p0.x + 0.5) * CELL, (p0.y + 0.5) * CELL, strokeW + 1.6);
+  }
+  if (drawHead) {
+    // 绘制中的“笔尖”：当前已画到的末端小圆点
+    let head = null;
+    for (let i = pts.length - 1; i >= 0; i--) {
+      if (pts[i].ts <= animT) { head = pts[i]; break; }
+    }
+    if (head) {
+      ctx.noStroke();
+      ctx.fill(col[0], col[1], col[2], 255);
+      ctx.circle((head.x + 0.5) * CELL, (head.y + 0.5) * CELL, strokeW + 1.6);
+    }
+  }
+}
+
+/* 轨迹画面：深色背景 + 等比例完整地图 + 全部玩家轨迹（含重绘动画） */
+function drawTracesScreen() {
+  background(TRACE_BG);
+  const round = tracesView.round;
+  const players = tracePlayersForRound(round);
+  const tl = traceTimeline(players);
+  const hasSegments = tl.segments > 0;
+
+  // 24×24 世界等比例映射进当前画布（不裁切、不拉伸，留边居中）
+  const s = Math.min(width / WORLD_W, height / WORLD_H);
+  const ox = (width - WORLD_W * s) / 2;
+  const oy = (height - WORLD_H * s) / 2;
+  const strokeW = Math.max(0.6, TRACE_LINE_PX / s);   // 换算回世界坐标 ≈ 3px 屏幕线宽
+
+  push();
+  translate(ox, oy);
+  scale(s);
+
+  if (!tracesView.animStartAt) {
+    // 同步等待：留白，只显示提示文字
+  } else if (!tracesView.done) {
+    // 绘制动画：统一时间轴，所有玩家同时生长（复用离屏缓冲，每帧重画到 animT）
+    if (!tracesView.animBuffer) {
+      tracesView.animBuffer = createGraphics(Math.ceil(WORLD_W), Math.ceil(WORLD_H));
+    }
+    const buf = tracesView.animBuffer;
+    if (buf) {
+      const span = Math.max(1, tl.t1 - tl.t0);
+      const k = Math.min(1, (Date.now() - tracesView.animStartAt) / TRACE_ANIM_MS);
+      const animT = tl.t0 + k * span;
+      buf.clear();
+      for (const p of players) {
+        traceDrawOne(buf, p.pts, traceColorOf(p.id), animT, strokeW, true);
+      }
+      image(buf, 0, 0, WORLD_W, WORLD_H);
+    }
+  } else {
+    // 静态画面：渲染一次到离屏缓存，之后每帧贴图（大量线段不重复计算）
+    if (!tracesView.staticBuffer) {
+      const buf = createGraphics(Math.ceil(WORLD_W), Math.ceil(WORLD_H));
+      if (buf) {
+        for (const p of players) {
+          traceDrawOne(buf, p.pts, traceColorOf(p.id), Infinity, strokeW, false);
+        }
+        tracesView.staticBuffer = buf;
+      }
+    }
+    if (tracesView.staticBuffer) {
+      image(tracesView.staticBuffer, 0, 0, WORLD_W, WORLD_H);
+    }
+  }
+  pop();
+
+  // 极简低对比度提示文字（屏幕空间，不干扰画面主体）
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(14);
+  if (!tracesView.animStartAt) {
+    fill(154, 162, 178, 170);
+    text('SYNCING TRACES…', width / 2, height * 0.5);
+  } else if (tracesView.done && !hasSegments) {
+    fill(154, 162, 178, 150);
+    text('NO MOVEMENT DATA', width / 2, height * 0.5);
+  }
+  textAlign(LEFT, TOP);
+  textSize(12);
+  fill(154, 163, 178, 120);
+  text('MOVEMENT TRACES · ROUND ' + round, 14, 12);
+}
+
+/* 轨迹动画完成后的排行榜入口（低调小按钮） */
+function updateTraceResultsButton() {
+  const btn = document.getElementById('btn-trace-results');
+  if (!btn) return;
+  btn.hidden = !(tracesView.active && tracesView.done);
+}
+
+function bindTraceResultsButton() {
+  const btn = document.getElementById('btn-trace-results');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (gamePhase() !== 'ended' || !tracesView.active) return;
+    resultsShown = true;
+    const ov = document.getElementById('results-overlay');
+    if (ov) ov.hidden = false;      // 先显示再构建：布局尺寸此时才可测量
+    buildResultsOverlay();
+  });
+}
+
+/* 排行榜面板内的关闭按钮：回到轨迹画面 */
+function bindResultsClose() {
+  const btn = document.getElementById('btn-results-close');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    resultsShown = false;
+    const ov = document.getElementById('results-overlay');
+    if (ov) ov.hidden = true;
   });
 }
 
@@ -3245,8 +3578,15 @@ function draw() {
   updateJoinButton();
   updateReadyButton();
   updateNetStatus();        // 底部状态行：连接状态/失败提示
+  updateTracesMode();       // 轨迹模式生命周期：ended → 同步等待 → 动画 → 静态
+  if (tracesModeActive()) {
+    // Movement Traces 结束画面：不画游戏世界、不跟随摄像机、不画任何游戏 UI
+    drawTracesScreen();
+    updateTraceResultsButton();
+    return;
+  }
   updateCamera(dt);
-  updateResultsOverlay();   // ended → 显示 HTML 结算覆盖层
+  updateResultsOverlay();   // ended → 显示 HTML 结算覆盖层（轨迹模式外兜底）
 
   push();
   translate(-gameState.camera.x, -gameState.camera.y); // 摄像机跟随

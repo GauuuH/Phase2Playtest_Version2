@@ -185,7 +185,7 @@
         })
         .then(function () {
           status('Loading sketch.js…');
-          return loadScript('sketch.js?v=16');
+          return loadScript('sketch.js?v=17');
         })
         .then(function () {
           sketchReady = true;
@@ -259,10 +259,14 @@
       <div id="results-map-wrap"><canvas id="results-map"></canvas></div>
       <div id="results-list"></div>
       <div id="results-footer">
+        <button id="btn-results-close" class="cal-btn" aria-label="Close results and return to traces">✕ CLOSE</button>
         <button id="btn-playagain" class="cal-btn">PLAY AGAIN</button>
       </div>
     </div>
   </div>
+
+  <!-- Movement Traces：轨迹动画完成后的排行榜入口（低调、贴边、不干扰画面主体） -->
+  <button id="btn-trace-results" class="trace-results-btn" hidden>RESULTS ▸</button>
 
   <!-- sketch.js 由上面的加载器在依赖就绪后加载，不在此处同步加载 -->
 </body>
