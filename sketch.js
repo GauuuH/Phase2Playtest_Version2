@@ -192,7 +192,8 @@ const READY_MIN_PLAYERS = 2;       // 联机模式至少 2 人才能开始
 
 /* ---------------- 移动平滑（视觉坐标，逻辑坐标仍是整数格） ---------------- */
 const MOVE_SMOOTH_K = 16;   // 玩家视觉位置追赶速率（1/s），约 90% 收敛 ≈ 145ms
-const CAM_SMOOTH_K  = 10;   // 摄像机平滑速率（1/s），比玩家略慢、避免抖动
+const CAM_SMOOTH_K  = 24;   // 摄像机平滑速率（1/s）：紧贴视觉坐标（≈ 96ms 收敛 90%），
+                            // 连续移动稳态滞后 ≈ v/k ≈ 9px，无明显追逐感、无抖动
 
 /* ---------------- 联机配置（SharedRoom / MQTT，实现见 js/net.js） ---------------- */
 const SHARE_CONFIG = {
@@ -630,6 +631,7 @@ function applyMyBase() {
     me.y = b.y;
     gameState.render.x = (b.x + 0.5) * CELL;
     gameState.render.y = (b.y + 0.5) * CELL;
+    snapCameraToPlayer();   // 摄像机随落位立即到位，不跨图滑行
   }
 }
 
@@ -696,9 +698,10 @@ function resetMyPlayer() {
   fx.rings.length = 0;          // 清掉上一局的视觉特效
   fx.bursts.length = 0;
   fx.floats.length = 0;
-  // 视觉坐标直接落位到基地（回基地不跨图滑行）
+  // 视觉坐标直接落位到基地（回基地不跨图滑行），摄像机同步立即到位
   gameState.render.x = (me.baseX != null ? me.baseX : me.x) * CELL + CELL / 2;
   gameState.render.y = (me.baseY != null ? me.baseY : me.y) * CELL + CELL / 2;
+  snapCameraToPlayer();
 }
 
 // 每帧调用：局号推进 / 倒计时锁定 / 结束 / 计分
@@ -1460,6 +1463,13 @@ function ensureMyColor() {
  *   render += (target - render) * (1 - e^(-k·dt))
  * 基于 deltaTime，与帧率无关；k=16 时约 145ms 收敛 90%（120–160ms
  * 目标区间），ease-out 缓动，连续移动自然衔接、无逐格停顿。
+ * 摄像机跟随视觉坐标（不是整数格），同样用指数平滑 + deltaTime；
+ * 收敛速率比视觉坐标更快（k=24 ≈ 96ms 收敛 90%），紧贴玩家、没有
+ * “慢慢追”的滞后感；连续移动时稳态滞后 ≈ v/k（约 9px，不到 1/4 格）。
+ * 目标先经 clampCam 按地图边界钳制 → 摄像机永不越界、不出空地
+ * （画布宽于地图时水平居中，高于地图时垂直居中，各种屏幕比例自适应）。
+ * 落位 / 换局 / 重生（setup / applyMyBase / resetMyPlayer）调用
+ * snapCameraToPlayer() 让摄像机立即到位，不跨图滑行。
  * 其他玩家的位置同样在本地插值（网络只发逻辑坐标，不发视觉坐标）。
  * ============================================================ */
 function frameDelta() {
@@ -1509,6 +1519,14 @@ function updateCamera(dt) {
   const t = clampCam(camTarget().x, camTarget().y);
   cam.x = smoothStep(cam.x, t.x, CAM_SMOOTH_K, dt);   // 平滑跟随视觉坐标
   cam.y = smoothStep(cam.y, t.y, CAM_SMOOTH_K, dt);
+}
+
+/* 摄像机立即落到玩家视觉位置（按地图边界钳制）：
+ * 用于初始落位 / 基地落位 / 换局重生——摄像机不跨图滑行。 */
+function snapCameraToPlayer() {
+  const t = clampCam(camTarget().x, camTarget().y);
+  gameState.camera.x = t.x;
+  gameState.camera.y = t.y;
 }
 
 /* ============================================================
@@ -2731,13 +2749,11 @@ function setup() {
 
   sensors.needPermission = needsSensorPermission();
 
-  // ── 4) 摄像机（以视觉坐标落位，避免开局跨图滑行） ──
+  // ── 4) 摄像机（以视觉坐标落位，立即到位、避免开局跨图滑行） ──
   try {
     gameState.render.x = (me.x + 0.5) * CELL;
     gameState.render.y = (me.y + 0.5) * CELL;
-    const t = clampCam(camTarget().x, camTarget().y);
-    gameState.camera.x = t.x;
-    gameState.camera.y = t.y;
+    snapCameraToPlayer();
   } catch (err) {
     reportInitError('camera', err);
   }
